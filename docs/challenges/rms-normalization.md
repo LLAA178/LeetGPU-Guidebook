@@ -1,4 +1,131 @@
-### [rms-normalization](https://leetgpu.com/challenges/rms-normalization)
+# [RMS Normalization](https://leetgpu.com/challenges/rms-normalization)
+
+## 原题解
+
+RMSNorm 可以拆成两个阶段：
+
+- 先求 `sum(x^2)`，拿到全局 scale
+- 再做 `y = x * scale * gamma + beta`
+
+> baseline
+
+基础版就是老老实实拆成三步：
+
+- 第一个 kernel 先算每个 block 的平方和
+- 第二个 kernel 再把这些 partial sums 归约成总和
+- 把总和拷回 host 算出 `inv_rms`
+- 第三个 kernel 做归一化写回
+
+这个版本不追求极限性能，但结构最直观，也最容易验证对不对。
+
+```cuda
+namespace {
+
+constexpr int kBlockSize = 256;
+
+__global__ void rms_sum_squares(const float* input, double* partial_sums, int N) {
+  __shared__ double shared[kBlockSize];
+
+  int tid = threadIdx.x;
+  int global_tid = blockIdx.x * blockDim.x + tid;
+  int stride = blockDim.x * gridDim.x;
+
+  double local_sum = 0.0;
+  for (int idx = global_tid; idx < N; idx += stride) {
+    double value = static_cast<double>(input[idx]);
+    local_sum += value * value;
+  }
+  shared[tid] = local_sum;
+  __syncthreads();
+
+  for (int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+    if (tid < offset) shared[tid] += shared[tid + offset];
+    __syncthreads();
+  }
+
+  if (tid == 0) partial_sums[blockIdx.x] = shared[0];
+}
+
+__global__ void rms_reduce_partial_sums(const double* partial_sums, double* total_sum, int count) {
+  __shared__ double shared[kBlockSize];
+
+  int tid = threadIdx.x;
+  double local_sum = 0.0;
+  for (int idx = tid; idx < count; idx += blockDim.x) {
+    local_sum += partial_sums[idx];
+  }
+  shared[tid] = local_sum;
+  __syncthreads();
+
+  for (int offset = blockDim.x / 2; offset > 0; offset >>= 1) {
+    if (tid < offset) shared[tid] += shared[tid + offset];
+    __syncthreads();
+  }
+
+  if (tid == 0) total_sum[0] = shared[0];
+}
+
+__global__ void rms_normalize(const float* input, float gamma, float beta, float* output, int N,
+                              float inv_rms) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx < N) {
+    output[idx] = input[idx] * inv_rms * gamma + beta;
+  }
+}
+
+}  // namespace
+```
+0.23 ms 9.9th (A100)
+
+> optimized
+
+真正麻烦的是这两个阶段之间要共享一个标量，而且不想把整段流程拆成太多 kernel。这里比较顺的做法是：
+
+- 优先尝试 cooperative launch
+- 用整个 grid 先归约平方和
+- `grid.sync()` 后由一个线程写出全局 scale
+- 再 `grid.sync()` 一次，所有线程直接做归一化写回
+
+这样只要 cooperative launch 成功，整题就是单 kernel 完成。再配一个普通 fallback 路径兜底。
+
+```cuda
+template <int kThreads>
+__global__ void rms_cooperative_kernel(const float* input,
+                                       float gamma,
+                                       float beta,
+                                       float* output,
+                                       int N,
+                                       float eps) {
+  cg::grid_group grid = cg::this_grid();
+  float local_sum = 0.0f;
+
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N; i += blockDim.x * gridDim.x) {
+    local_sum += input[i] * input[i];
+  }
+
+  float block_sum = block_reduce_sum<kThreads>(local_sum);
+  if (threadIdx.x == 0) atomicAdd(&g_sum_sq, block_sum);
+  grid.sync();
+
+  if (blockIdx.x == 0 && threadIdx.x == 0) {
+    g_scale = rsqrtf(g_sum_sq / float(N) + eps) * gamma;
+  }
+  grid.sync();
+
+  float scale = g_scale;
+  for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < N; i += blockDim.x * gridDim.x) {
+    output[i] = fmaf(input[i], scale, beta);
+  }
+}
+```
+0.04 ms 74.1th (A100)
+
+这题最值钱的点不是公式，而是怎么把“先求 scale，再用 scale”压成一条高效执行路径。
+
+完整代码：[`solutions/normalization/rms-normalization.cu`](../../solutions/normalization/rms-normalization.cu)
+
+## 优化版
+
 *环境: CUDA*
 
 对长度为 `N` 的一维单精度浮点数向量计算均方根归一化（RMS Normalization）：先求均方根 `rms = sqrt(mean(x^2) + eps)`，再按标量参数 `gamma` 与 `beta` 计算 `output[i] = gamma * (input[i] / rms) + beta`。

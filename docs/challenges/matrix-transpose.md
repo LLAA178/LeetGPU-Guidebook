@@ -1,4 +1,143 @@
-### [matrix-transpose](https://leetgpu.com/challenges/matrix-transpose)
+# [Matrix Transpose](https://leetgpu.com/challenges/matrix-transpose)
+
+## 原题解
+
+> 基础实现
+```cuda
+#include <cuda_runtime.h>
+#define BLOCK_SIZE 32
+__global__ void matrix_transpose_kernel(const float* input, float* output, int rows, int cols) {
+    int r = blockIdx.y * blockDim.y + threadIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if(r < rows && c < cols)
+        output[c * rows + r] = input[r * cols + c];
+}
+
+// input, output are device pointers (i.e. pointers to memory on the GPU)
+extern "C" void solve(const float* input, float* output, int rows, int cols) {
+    dim3 threadsPerBlock(BLOCK_SIZE, BLOCK_SIZE);
+    dim3 blocksPerGrid((cols + BLOCK_SIZE - 1) / BLOCK_SIZE,
+                       (rows + BLOCK_SIZE - 1) / BLOCK_SIZE);
+
+    matrix_transpose_kernel<<<blocksPerGrid, threadsPerBlock>>>(input, output, rows, cols);
+    cudaDeviceSynchronize();
+}
+```
+0.27386 ms 18.9th percentile (B200)
+
+中规中矩，将输入的行列互换赋值到输出。
+
+> 共享内存基础版
+```cuda
+#define BLOCK_SIZE 16
+__global__ void matrix_transpose_kernel(const float* input, float* output, int rows, int cols) {
+    int r = blockIdx.y * blockDim.y + threadIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    __shared__ float tile[BLOCK_SIZE][BLOCK_SIZE];
+    if(r < rows && c < cols){
+        tile[threadIdx.x][threadIdx.y] = input[r * cols + c];
+        output[c * rows + r] = tile[threadIdx.x][threadIdx.y];
+    }
+}
+```
+0.18147 ms 35.9th percentile (B200)
+
+仅仅访存时经过共享内存，就有大幅提升。原因是input数组的访存在warp内(threadIdx.x增长方向，即c）是连续的，走共享内存时可以合并。
+
+> 共享内存进阶版
+```cuda
+#define BLOCK_SIZE 16
+__global__ void matrix_transpose_kernel(const float* input, float* output, int rows, int cols) {
+    int r = blockIdx.y * blockDim.y + threadIdx.y;
+    int c = blockIdx.x * blockDim.x + threadIdx.x;
+    int transR = blockIdx.x * blockDim.x + threadIdx.y;
+    int transC = blockIdx.y * blockDim.y + threadIdx.x;
+    __shared__ float tile[BLOCK_SIZE][BLOCK_SIZE];
+    if(r < rows && c < cols){
+        tile[threadIdx.y][threadIdx.x] = input[r * cols + c];
+    }
+    __syncthreads();
+    if(transR < cols && transC < rows){
+        output[transR * rows + transC] = tile[threadIdx.x][threadIdx.y];
+    }
+}
+```
+0.178 ms 37.7th percentile (B200)
+
+通过将共享内存的坐标转置，使得output访存也变得连续。但是线程之间存在交叉访问，需要做同步。
+
+为什么共享内存可以跨行访问，但是输入输出数组不能呢？
+因为共享内存访存效率非常高，和L1缓存相当，约几十个cycles，但input/output属于global显存，每次访问需要上百个cycles，不合并的话效率非常低下。
+
+> 终极版
+```cuda
+// solution.cu
+#include <cuda_runtime.h>
+#define TILE_DIM    32
+#define BLOCK_ROWS   2
+
+__global__ void transpose_cp_async_kernel(
+    const float* __restrict__ input,
+          float* __restrict__ output,
+    int width, int height)  // width=cols, height=rows
+{
+    // 消除 bank conflict，多一列
+    __shared__ float tile[TILE_DIM][TILE_DIM + 1];
+
+    int xIndex = blockIdx.x * TILE_DIM + threadIdx.x;
+    int yIndex = blockIdx.y * TILE_DIM + threadIdx.y;
+    const float* srcPtr = input + yIndex * width + xIndex;
+
+
+    // 普通拷贝
+    for (int i = 0; i < TILE_DIM; i += BLOCK_ROWS) {
+        int y = yIndex + i;
+        if (y < height && xIndex < width)
+            tile[threadIdx.y + i][threadIdx.x] =
+                input[y * width + xIndex];
+    }
+
+    __syncthreads();
+
+    // 写回全局内存，注意转置坐标
+    xIndex = blockIdx.y * TILE_DIM + threadIdx.x;
+    yIndex = blockIdx.x * TILE_DIM + threadIdx.y;
+    for (int i = 0; i < TILE_DIM; i += BLOCK_ROWS) {
+        int y = yIndex + i;
+        if (y < width && xIndex < height) {
+            output[y * height + xIndex] =
+                tile[threadIdx.x][threadIdx.y + i];
+        }
+    }
+}
+
+extern "C" void solve(
+    const float* input, float* output,
+    int rows, int cols)
+{
+    dim3 threads(TILE_DIM, BLOCK_ROWS);
+    dim3 grid((cols + TILE_DIM - 1) / TILE_DIM,
+              (rows + TILE_DIM - 1) / TILE_DIM);
+
+    transpose_cp_async_kernel
+        <<<grid, threads>>>(input, output, cols, rows);
+    //cudaDeviceSynchronize();
+}
+```
+0.06781 ms 98.1th percentile (B200)
+
+<img width="200" height="200" alt="image" src="https://github.com/user-attachments/assets/fb5d3574-3dd2-4d7c-8382-7ddcb9078ef3" />
+
+主要有这几个优化点：
+- 共享内存列号+1,让每行物理跨过bank，消除bank conflict
+- tile为32正好是warp大小，row为2实现指令并行
+- restrict限定符，设定内存不重叠方便编译优化
+- 去除了显式的device同步
+
+进一步了解：https://developer.nvidia.com/blog/efficient-matrix-transpose-cuda-cc/
+
+## 优化版
+
 *环境: CUDA*
 
 给定行主序存储的 `rows × cols` 单精度浮点矩阵 `input`，将其转置为 `cols × rows` 的行主序结果矩阵 `output`，满足任意位置 `output[c * rows + r] = input[r * cols + c]`。

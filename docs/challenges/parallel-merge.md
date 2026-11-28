@@ -1,4 +1,120 @@
-### [parallel-merge](https://leetgpu.com/challenges/parallel-merge)
+# [Parallel Merge](https://leetgpu.com/challenges/parallel-merge)
+
+## 原题解
+
+这题的核心不是比较本身，而是怎么把两个有序数组切成彼此独立的小段。
+
+> baseline
+
+基础版可以先不做 tile merge，而是直接让每个元素自己去找最终位置。
+
+做法很直接：
+
+- `A[i]` 用二分找出它前面应该有多少个 `B` 元素
+- `B[j]` 用二分找出它前面应该有多少个 `A` 元素
+- 然后各自把自己写到 `C` 的唯一位置
+
+真正难想的是“二分里到底比较什么”：
+
+- `A` 这边要找 `lower_bound(B, A[i])`
+- `B` 这边要找 `upper_bound(A, B[j])`
+
+为什么要这样分：
+
+- 对 `A[i]` 来说，要数的是严格小于它的 `B`。所以一旦看到 `B[mid] >= A[i]`，答案一定在左边，这就是 `lower_bound`
+- 对 `B[j]` 来说，要把所有等于它的 `A` 也算进前缀里。所以一旦看到 `A[mid] > B[j]`，才说明右边太大，这就是 `upper_bound`
+
+这两个判断一左一右，重复元素就不会撞到同一个位置，稳定顺序也自然成立。
+
+```cuda
+#define BLOCK_SIZE 256
+
+__device__ inline int binary_search(const float* B, int N, float k, bool is_upper) {
+  int l = 0, r = N;
+  while (l < r) {
+    int mid = (l + r) / 2;
+    if ((!is_upper && B[mid] >= k) || (is_upper && B[mid] > k)) {
+      r = mid;
+    } else {
+      l = mid + 1;
+    }
+  }
+  return l;
+}
+
+__global__ void asc_merge_A(const float* A, const float* B, float* C, int M, int N) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= M) return;
+  int countB = binary_search(B, N, A[idx], false);
+  C[countB + idx] = A[idx];
+}
+
+__global__ void asc_merge_B(const float* A, const float* B, float* C, int M, int N) {
+  int idx = blockIdx.x * blockDim.x + threadIdx.x;
+  if (idx >= N) return;
+  int countA = binary_search(A, M, B[idx], true);
+  C[countA + idx] = B[idx];
+}
+
+extern "C" void solve(const float* A, const float* B, float* C, int M, int N) {
+  asc_merge_A<<<(M + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(A, B, C, M, N);
+  asc_merge_B<<<(N + BLOCK_SIZE - 1) / BLOCK_SIZE, BLOCK_SIZE>>>(A, B, C, M, N);
+}
+```
+2.05 ms 50.0th (A100)
+
+这版最适合先把“相等元素时为什么一个用 lower_bound、一个用 upper_bound”这件事想透。
+
+> optimized
+
+再往上走，才是 `merge path`：
+
+- 先在全局对角线上给每个 block 分一段输出区间
+- 用二分找到这段区间对应的 `A/B` 分界点
+- 把这块输入搬到 shared memory
+- 再在 block 内给每个线程分一个更小的对角线段
+
+这样每个 block 都是在合并自己的一小块局部问题，不需要线程之间反复抢位置。
+
+```cuda
+template <typename T>
+__device__ __forceinline__ int merge_path_partition(const T* a, int m, const T* b, int n, int diag) {
+  int low = max(0, diag - n);
+  int high = min(diag, m);
+  while (low < high) {
+    int mid = (low + high) >> 1;
+    int j = diag - mid;
+    if (j > 0 && mid < m && b[j - 1] >= a[mid]) low = mid + 1;
+    else high = mid;
+  }
+  return low;
+}
+
+__global__ void parallel_merge_kernel(const float* a, const float* b, float* c, int m, int n) {
+  __shared__ float tile[kTileItems];
+  int block_diag = blockIdx.x * kTileItems;
+  int total = m + n;
+  if (block_diag >= total) return;
+
+  int tile_count = min(kTileItems, total - block_diag);
+  int a0 = merge_path_partition(a, m, b, n, block_diag);
+  int a1 = merge_path_partition(a, m, b, n, block_diag + tile_count);
+  int b0 = block_diag - a0;
+  int b1 = block_diag + tile_count - a1;
+
+  // load tile_a / tile_b to shared memory
+  // each thread merges its own diagonal slice
+  // write back contiguous outputs
+}
+```
+1.02 ms 83.3th (A100)
+
+这题真正值钱的是“先切输出，再反推输入”的思路，和 GEMM 那类题很像。
+
+完整代码：[`solutions/reduction/parallel-merge.cu`](../../solutions/reduction/parallel-merge.cu)
+
+## 优化版
+
 *环境: CUDA*
 
 给定两个已按非递减顺序排好序的 32 位浮点数组 `A`（长度 `M`）和 `B`（长度 `N`），将它们合并为单个长度为 `M + N` 的非递减有序数组 `C`。
