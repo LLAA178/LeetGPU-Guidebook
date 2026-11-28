@@ -233,6 +233,33 @@ int4_woq_matmul_mma_128x64_kernel(const __half* __restrict__ x,
                 __floats2half2_rn(acc[i][j][2], acc[i][j][3]);
         }
     }
+#else
+    const int block_m = blockIdx.y * kBM;
+    const int block_n = blockIdx.x * kBN;
+    const int half_k = K >> 1;
+    const int num_groups = K >> group_shift;
+
+    for (int idx = threadIdx.x; idx < kBM * kBN; idx += blockDim.x) {
+        const int row = block_m + (idx / kBN);
+        const int col = block_n + (idx % kBN);
+        if (row >= M || col >= N) {
+            continue;
+        }
+        const __half* x_row = x + static_cast<size_t>(row) * K;
+        const uint8_t* w_row = w_q + static_cast<size_t>(col) * half_k;
+        const __half* s_row = scales + static_cast<size_t>(col) * num_groups;
+
+        float acc = 0.0f;
+        for (int k = 0; k < K; k += 2) {
+            const uint8_t packed = w_row[k >> 1];
+            const int w0 = static_cast<int>(packed >> 4) - 8;
+            const int w1 = static_cast<int>(packed & 0x0F) - 8;
+            const float scale = __half2float(s_row[k >> group_shift]);
+            acc = fmaf(__half2float(x_row[k]), static_cast<float>(w0) * scale, acc);
+            acc = fmaf(__half2float(x_row[k + 1]), static_cast<float>(w1) * scale, acc);
+        }
+        y[static_cast<size_t>(row) * N + col] = __float2half(acc);
+    }
 #endif
 }
 
