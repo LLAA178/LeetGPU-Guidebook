@@ -1,4 +1,23 @@
-### [count-2d-array-element](https://leetgpu.com/challenges/count-2d-array-element)
+# [Count 2D Array Element](https://leetgpu.com/challenges/count-2d-array-element)
+
+## 原题解
+
+```cuda
+__global__ void count_2d_equal_kernel(const int* input, int* output, int N, int M, int K) {
+    int col = blockDim.x * blockIdx.x + threadIdx.x;
+    int row = blockDim.y * blockIdx.y + threadIdx.y;
+    if(col == 0 && row < N){
+        for(int i = 0; i < M; i++){
+            bool equal = input[row * M + i] == K ;
+            atomicAdd(output, equal);
+        }
+    }
+}
+```
+34.01452 ms 0.0th percentile (B200)
+
+## 优化版
+
 *环境: CUDA*
 
 给定行主序连续存储的二维 32 位整数矩阵 `input`（尺寸 `N x M`）与目标整数 `K`，统计整个矩阵中值等于 `K` 的元素总个数并写入 `output[0]`。

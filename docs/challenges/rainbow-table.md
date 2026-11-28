@@ -1,4 +1,22 @@
-### [rainbow-table](https://leetgpu.com/challenges/rainbow-table)
+# [Rainbow Table](https://leetgpu.com/challenges/rainbow-table)
+
+## 原题解
+
+```cuda
+__global__ void fnv1a_hash_kernel(const int* input, unsigned int* output, int N, int R) {
+    const int idx = blockDim.x * blockIdx.x + threadIdx.x;
+    if(idx>=N) return;
+    auto temp = input[idx];
+    while(R--){
+        temp = fnv1a_hash(temp);
+    }
+    output[idx] = temp;
+}
+```
+0.05202 ms 12.5th percentile (B200)
+
+## 优化版
+
 *环境: CUDA*
 
 对长度为 `N` 的 32 位整数数组并行执行 `R` 轮迭代 FNV-1a 哈希：每一轮按小端序从低字节到高字节依次提取输入值的 4 个字节，从初始基准值 `2166136261` 出发逐字节执行 `(hash ^ byte) * 16777619`（保留低 32 位无符号结果），上一轮输出的哈希值直接作为下一轮的输入，最终将第 `R` 轮结果写入 `output`。
