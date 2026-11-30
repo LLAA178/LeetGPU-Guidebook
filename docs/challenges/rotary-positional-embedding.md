@@ -78,3 +78,44 @@ __global__ void rope_pairs_kernel(const float* Q,
 `D = 128` 这类固定热路径，可以专门做 `float4` 版本，把前半和后半各按向量读出来再一起写回。
 
 完整代码：[`solutions/transformer/rotary-positional-embedding.cu`](../../solutions/transformer/rotary-positional-embedding.cu)
+
+## 优化版
+
+*环境: CUDA*
+
+对批量查询向量矩阵 `Q`（形状 `[M, D]`，偶数列宽 `D`）施加旋转位置编码（RoPE）：按列对折出前半段 `x1 = Q[:, :D/2]` 与后半段 `x2 = Q[:, D/2:]`，将 `rotate_half(Q) = [-x2, x1]` 与预计算的对折同值余弦表 `cos`、正弦表 `sin`（形状均为 `[M, D]`，每行满足 `cos[m, j + D/2] = cos[m, j]`、`sin[m, j + D/2] = sin[m, j]`）逐元素组合，输出 `output = Q * cos + rotate_half(Q) * sin`。
+
+用官方样例（`M = 2, D = 4`，半宽 `D / 2 = 2`）走一遍：
+1. **第 0 行恒等保持**：`Q[0] = [1, 2, 3, 4]`，`cos[0] = [1, 1, 1, 1]`，`sin[0] = [0, 0, 0, 0]`，正弦项全零，输出保持 `[1.0, 2.0, 3.0, 4.0]`。
+2. **第 1 行正交旋转**：`Q[1] = [1, 1, 1, 1]`，`rotate_half(Q[1]) = [-1, -1, 1, 1]`，`cos[1]` 全 `0`、`sin[1]` 全 `1`，输出为 `[-1.0, -1.0, 1.0, 1.0]`。
+
+> baseline
+
+基础版按展平元素总数 `M × D` 启动一维线程网格，每个线程负责计算单个输出位置 `(row, col)`：根据 `col < D / 2` 选择配对列 `-Q[row, col + D/2]` 或 `Q[row, col - D/2]`，与对应 `cos`、`sin` 做乘加写回 `output`：
+
+```cuda
+// 单线程处理一个输出位置，按前半/后半段读取配对元素
+const float q_val = Q[idx];
+const float rot_val = (col < half) ? -Q[row_base + col + half] : Q[row_base + col - half];
+output[idx] = fmaf(q_val, cos[idx], rot_val * sin[idx]);
+```
+
+> optimized：对折对称复数对复用 + `float4` 流式向量化读写
+
+在官方性能规模 `M = 1,048,576, D = 128`（单个矩阵达 `536.87 MB`，逻辑读写总量达 `2.15 GB`）下，算子受限于全局显存带宽：
+- **配对同读与对折表减半访存**：同一线程同时承接前半段 `j..j+3` 与后半段 `j + D/2 .. j + D/2 + 3` 共 8 个元素。这样 `Q` 的前后两半在寄存器内一次交叉复用，无需像基础版那样被重复读取；同时利用规范给定的对折等值布局（`j` 与 `j + D/2` 处的 `cos`、`sin` 完全相同），每对向量只需读取前半段的 `cos` 与 `sin` 各一次，将全局总流量从 `2.15 GB` 压降至 `1.61 GB`。
+- **缓存流式 `128-bit` 向量读写**：针对 `D = 128` 固化移位寻址（消除整除取模），用 `ld.global.cs.v4.f32` 流式读取输入并用 `st.global.cs.v4.f32` 流式写出 `output`，避免大张量冲刷二级缓存并省去写分配回读；当 `D` 无法被 `8` 整除（如 `D = 2, 6`）或地址未对齐时自动回退至通用配对核函数。
+
+```cuda
+// 一次读取 Q 前后两半及单份对折 cos/sin（共 4 个 float4），流式写出前后两段结果
+const float4 q_lo = load_cs_v4(Q + base);
+const float4 q_hi = load_cs_v4(Q + base + 64u);
+const float4 c_v  = load_cs_v4(cos_tab + base);
+const float4 s_v  = load_cs_v4(sin_tab + base);
+store_cs_v4(output + base,       make_float4(fmaf(q_lo.x, c_v.x, -q_hi.x * s_v.x), ...));
+store_cs_v4(output + base + 64u, make_float4(fmaf(q_hi.x, c_v.x,  q_lo.x * s_v.x), ...));
+```
+
+在 Tesla T4 上每次计时前刷空 `16 MiB` 二级缓存，对官方性能规模 `M = 1,048,576, D = 128` 取 15 轮中位数：基础版耗时 `7.25 ms`（物理带宽 `222.3 GB/s`），优化版降至 **`5.54 ms`**（物理实测带宽达 **`290.5 GB/s`**，折算四张全尺寸张量的等效吞吐达 **`387.3 GB/s`**，最大绝对误差 `4.77e-7`）；提交 LeetGPU 官方 Tesla T4 实测耗时 **`7.63 ms`**，位列 **第 93.5 百分位**。
+
+完整代码：[逐元素基线实现](../../solutions/transformer/rotary-positional-embedding-baseline.cu) · [对折配对与流式向量化优化实现](../../solutions/transformer/rotary-positional-embedding-opt.cu)
