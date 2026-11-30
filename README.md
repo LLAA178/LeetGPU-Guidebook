@@ -11,7 +11,7 @@
 
 ## 索引
 
-[简单 · 12 题](#简单题导览)　·　[中等 · 51 题](#中等题导览)　·　[困难 · 12 题](#困难题导览)
+[简单 · 13 题](#简单题导览)　·　[中等 · 63 题](#中等题导览)　·　[困难 · 15 题](#困难题导览)
 
 <a name="简单题"></a>
 
@@ -25,6 +25,7 @@
 | <a name="matrix-multiplication"></a>[Matrix Multiplication](docs/challenges/matrix-multiplication.md) | <a name="leaky-relu"></a>[Leaky ReLU](docs/challenges/leaky-relu.md) |
 | <a name="reverse-array"></a>[Reverse Array](docs/challenges/reverse-array.md) | [Gaussian Error Gated Linear Unit](docs/challenges/gaussian-error-gated-linear-unit.md) |
 | <a name="value-clipping"></a>[Value Clipping](docs/challenges/value-clipping.md) | <a name="rainbow-table"></a>[Rainbow Table](docs/challenges/rainbow-table.md) |
+| [Interleave Arrays](docs/challenges/interleave-arrays.md) | |
 
 <a name="中等题"></a>
 
@@ -43,6 +44,10 @@
 | <a name="weight-dequantization"></a>[Weight Dequantization](docs/challenges/weight-dequantization.md) | [Linear Recurrence](docs/challenges/linear-recurrence.md) |
 | <a name="dot-product"></a>[Dot Product](docs/challenges/dot-product.md) | [SSM Selective Scan](docs/challenges/ssm-selective-scan.md) |
 | <a name="hadamard-transform"></a>[Hadamard Transform](docs/challenges/hadamard-transform.md) | [Speculative Decoding Verification](docs/challenges/speculative-decoding-verification.md) |
+| [INT4 Weight-Only Quantized MatMul](docs/challenges/int4-weight-only-quantized-matmul.md) | [Adder Transformer Inference](docs/challenges/adder-transformer-inference.md) |
+| [Matrix Power](docs/challenges/matrix-power.md) | [INT8 KV-Cache Attention](docs/challenges/int8-kv-cache-attention.md) |
+| [Multi-LoRA Batched Linear](docs/challenges/multi-lora-batched-linear.md) | [Split-KV Attention Reduction](docs/challenges/split-kv-attention-reduction.md) |
+| [Subarray Sum](docs/challenges/subarray-sum.md) | [SwiGLU MLP Block](docs/challenges/swiglu-mlp-block.md) |
 
 | 归约、扫描与选择 | 空间算子与邻域计算 |
 | --- | --- |
@@ -57,6 +62,7 @@
 | [Max Subarray Sum](docs/challenges/max-subarray-sum.md) | [Nearest Neighbor](docs/challenges/nearest-neighbor.md) |
 | [Top-K Selection](docs/challenges/top-k-selection.md) |  |
 | [Top-p Sampling](docs/challenges/top-p-sampling.md) |  |
+| [Integral Image](docs/challenges/integral-image.md) | |
 
 | 归一化与概率 | 训练与优化 |
 | --- | --- |
@@ -64,7 +70,9 @@
 | [Layer Normalization](docs/challenges/layer-normalization.md) | [Muon Optimizer](docs/challenges/muon-optimizer.md) |
 | <a name="rms-normalization"></a>[RMS Normalization](docs/challenges/rms-normalization.md) | [Distillation KL Divergence](docs/challenges/distillation-kl-divergence.md) |
 | [Fused Residual Add And RMS Norm](docs/challenges/fused-residual-add-and-rms-norm.md) | [PPO Clipped Surrogate Loss](docs/challenges/ppo-clipped-surrogate-loss.md) |
-| <a name="softmax"></a>[Softmax](docs/challenges/softmax.md) |  |
+| <a name="softmax"></a>[Softmax](docs/challenges/softmax.md) | [Categorical Cross Entropy Loss](docs/challenges/categorical-cross-entropy-loss.md) |
+| [Fused LayerNorm Linear GELU](docs/challenges/fused-layernorm-linear-gelu.md) | |
+| [Group Normalization](docs/challenges/group-normalization.md) | |
 
 <a name="困难题"></a>
 
@@ -78,3 +86,6 @@
 | [Sliding Window Self Attention](docs/challenges/sliding-window-self-attention.md) | [Sorting](docs/challenges/sorting.md) |
 | [Linear Self Attention](docs/challenges/linear-self-attention.md) | [K Means Clustering](docs/challenges/k-means-clustering.md) |
 | <a name="gpt-2-transformer-block"></a>[GPT-2 Transformer Block](docs/challenges/gpt-2-transformer-block.md) | [Multi Agent Simulation](docs/challenges/multi-agent-simulation.md) |
+| [Fused RMSNorm and W8A8 Linear](docs/challenges/fused-rmsnorm-and-w8a8-linear.md) | |
+| [Llama Transformer Block](docs/challenges/llama-transformer-block.md) | |
+| [Fused RoPE Causal Attention](docs/challenges/fused-rope-causal-attention.md) | |
