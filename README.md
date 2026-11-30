@@ -11,7 +11,7 @@
 
 ## 索引
 
-[简单 · 13 题](#简单题导览)　·　[中等 · 63 题](#中等题导览)　·　[困难 · 15 题](#困难题导览)
+[简单 · 19 题](#简单题导览)　·　[中等 · 92 题](#中等题导览)　·　[困难 · 32 题](#困难题导览)
 
 <a name="简单题"></a>
 
@@ -25,7 +25,11 @@
 | <a name="matrix-multiplication"></a>[Matrix Multiplication](docs/challenges/matrix-multiplication.md) | <a name="leaky-relu"></a>[Leaky ReLU](docs/challenges/leaky-relu.md) |
 | <a name="reverse-array"></a>[Reverse Array](docs/challenges/reverse-array.md) | [Gaussian Error Gated Linear Unit](docs/challenges/gaussian-error-gated-linear-unit.md) |
 | <a name="value-clipping"></a>[Value Clipping](docs/challenges/value-clipping.md) | <a name="rainbow-table"></a>[Rainbow Table](docs/challenges/rainbow-table.md) |
-| [Interleave Arrays](docs/challenges/interleave-arrays.md) | |
+| [Interleave Arrays](docs/challenges/interleave-arrays.md) | [GELU Activation](docs/challenges/gelu-activation.md) |
+| [Matrix Addition](docs/challenges/matrix-addition.md) | [RGB to Grayscale](docs/challenges/rgb-to-grayscale.md) |
+| | [Sigmoid Activation](docs/challenges/sigmoid-activation.md) |
+| | [Sigmoid Linear Unit](docs/challenges/sigmoid-linear-unit.md) |
+| | [Swish-Gated Linear Unit](docs/challenges/swish-gated-linear-unit.md) |
 
 <a name="中等题"></a>
 
@@ -48,6 +52,16 @@
 | [Matrix Power](docs/challenges/matrix-power.md) | [INT8 KV-Cache Attention](docs/challenges/int8-kv-cache-attention.md) |
 | [Multi-LoRA Batched Linear](docs/challenges/multi-lora-batched-linear.md) | [Split-KV Attention Reduction](docs/challenges/split-kv-attention-reduction.md) |
 | [Subarray Sum](docs/challenges/subarray-sum.md) | [SwiGLU MLP Block](docs/challenges/swiglu-mlp-block.md) |
+| [2D FFT](docs/challenges/2d-fft.md) | [Beam Search Step](docs/challenges/beam-search-step.md) |
+| [FP16 Dot Product](docs/challenges/fp16-dot-product.md) | [Fused Logit Penalties](docs/challenges/fused-logit-penalties.md) |
+| | [Fused QKV Projection with RoPE and KV Cache Update](docs/challenges/fused-qkv-projection-with-rope-and-kv-cache-update.md) |
+| | [Kimi Delta Attention](docs/challenges/kimi-delta-attention.md) |
+| | [MoE Token Dispatch](docs/challenges/moe-token-dispatch.md) |
+| | [MoE Top-K Gating](docs/challenges/moe-top-k-gating.md) |
+| | [Paged KV-Cache Attention](docs/challenges/paged-kv-cache-attention.md) |
+| | [Shared-Prefix Cascade Attention](docs/challenges/shared-prefix-cascade-attention.md) |
+| | [Softmax Attention Backward](docs/challenges/softmax-attention-backward.md) |
+| | [Vision Transformer Patch Embedding](docs/challenges/vision-transformer-patch-embedding.md) |
 
 | 归约、扫描与选择 | 空间算子与邻域计算 |
 | --- | --- |
@@ -60,9 +74,16 @@
 | [Stream Compaction](docs/challenges/stream-compaction.md) | [2D Subarray Sum](docs/challenges/2d-subarray-sum.md) |
 | <a name="parallel-merge"></a>[Parallel Merge](docs/challenges/parallel-merge.md) | [3D Subarray Sum](docs/challenges/3d-subarray-sum.md) |
 | [Max Subarray Sum](docs/challenges/max-subarray-sum.md) | [Nearest Neighbor](docs/challenges/nearest-neighbor.md) |
-| [Top-K Selection](docs/challenges/top-k-selection.md) |  |
-| [Top-p Sampling](docs/challenges/top-p-sampling.md) |  |
+| [Top-K Selection](docs/challenges/top-k-selection.md) | [Connected Components](docs/challenges/connected-components.md) |
+| [Top-p Sampling](docs/challenges/top-p-sampling.md) | [N-body Gravitational Force](docs/challenges/n-body-gravitational-force.md) |
 | [Integral Image](docs/challenges/integral-image.md) | |
+| [Count 3D Array Element](docs/challenges/count-3d-array-element.md) | |
+| [Hamming Top-K Search](docs/challenges/hamming-top-k-search.md) | |
+| [Min-P Sampling](docs/challenges/min-p-sampling.md) | |
+| [Monte Carlo Integration](docs/challenges/monte-carlo-integration.md) | |
+| [Row-wise Argmax](docs/challenges/row-wise-argmax.md) | |
+| [Scatter Add](docs/challenges/scatter-add.md) | |
+| [Segmented Exclusive Prefix Sum](docs/challenges/segmented-prefix-sum.md) | |
 
 | 归一化与概率 | 训练与优化 |
 | --- | --- |
@@ -71,8 +92,14 @@
 | <a name="rms-normalization"></a>[RMS Normalization](docs/challenges/rms-normalization.md) | [Distillation KL Divergence](docs/challenges/distillation-kl-divergence.md) |
 | [Fused Residual Add And RMS Norm](docs/challenges/fused-residual-add-and-rms-norm.md) | [PPO Clipped Surrogate Loss](docs/challenges/ppo-clipped-surrogate-loss.md) |
 | <a name="softmax"></a>[Softmax](docs/challenges/softmax.md) | [Categorical Cross Entropy Loss](docs/challenges/categorical-cross-entropy-loss.md) |
-| [Fused LayerNorm Linear GELU](docs/challenges/fused-layernorm-linear-gelu.md) | |
-| [Group Normalization](docs/challenges/group-normalization.md) | |
+| [Fused LayerNorm Linear GELU](docs/challenges/fused-layernorm-linear-gelu.md) | [DPO Sequence Loss](docs/challenges/dpo-sequence-loss.md) |
+| [Group Normalization](docs/challenges/group-normalization.md) | [Fused AdamW](docs/challenges/fused-adamw.md) |
+| | [GRPO Surrogate Loss](docs/challenges/grpo-surrogate-loss.md) |
+| | [Layer Norm Backward](docs/challenges/layer-norm-backward.md) |
+| | [Logistic Regression](docs/challenges/logistic-regression.md) |
+| | [Mean Squared Error](docs/challenges/mean-squared-error.md) |
+| | [MoE Expert Weight Gradient](docs/challenges/moe-expert-weight-gradient.md) |
+| | [RMS Norm Backward](docs/challenges/rms-norm-backward.md) |
 
 <a name="困难题"></a>
 
@@ -86,6 +113,21 @@
 | [Sliding Window Self Attention](docs/challenges/sliding-window-self-attention.md) | [Sorting](docs/challenges/sorting.md) |
 | [Linear Self Attention](docs/challenges/linear-self-attention.md) | [K Means Clustering](docs/challenges/k-means-clustering.md) |
 | <a name="gpt-2-transformer-block"></a>[GPT-2 Transformer Block](docs/challenges/gpt-2-transformer-block.md) | [Multi Agent Simulation](docs/challenges/multi-agent-simulation.md) |
-| [Fused RMSNorm and W8A8 Linear](docs/challenges/fused-rmsnorm-and-w8a8-linear.md) | |
-| [Llama Transformer Block](docs/challenges/llama-transformer-block.md) | |
+| [Fused RMSNorm and W8A8 Linear](docs/challenges/fused-rmsnorm-and-w8a8-linear.md) | [Fast Fourier Transform](docs/challenges/fast-fourier-transform.md) |
+| [Llama Transformer Block](docs/challenges/llama-transformer-block.md) | [Non-Maximum Suppression](docs/challenges/non-max-suppression.md) |
 | [Fused RoPE Causal Attention](docs/challenges/fused-rope-causal-attention.md) | |
+| [Differential Attention](docs/challenges/differential-attention.md) | |
+| [Diffusion Transformer Block](docs/challenges/diffusion-transformer-block.md) | |
+| [Flash Decoding Attention](docs/challenges/flash-decoding-attention.md) | |
+| [FP8 Block-Scaled GEMM](docs/challenges/fp8-block-scaled-gemm.md) | |
+| [Fused Gate-Up Projection with SiLU](docs/challenges/fused-gate-up-projection-with-silu.md) | |
+| [Fused Linear Cross Entropy](docs/challenges/fused-linear-cross-entropy.md) | |
+| [Fused Mamba-2 SSD Scan](docs/challenges/fused-mamba-2-ssd-scan.md) | |
+| [Fused MoE SwiGLU Layer](docs/challenges/fused-moe-swiglu-layer.md) | |
+| [Fused Residual Add and LayerNorm with Saved Statistics](docs/challenges/fused-residual-add-and-layernorm-with-saved-statistics.md) | |
+| [Gated Attention](docs/challenges/gated-attention.md) | |
+| [Multi-Head Latent Attention Decode](docs/challenges/multi-head-latent-attention-decode.md) | |
+| [Multi-Scale Deformable Attention](docs/challenges/multi-scale-deformable-attention.md) | |
+| [NVFP4 Matrix Multiplication](docs/challenges/nvfp4-matrix-multiplication.md) | |
+| [Softcapped Sliding Window Attention](docs/challenges/softcapped-sliding-window-attention.md) | |
+| [Speculative Tree Attention](docs/challenges/speculative-tree-attention.md) | |

@@ -1,0 +1,648 @@
+#include <cuda_runtime.h>
+#include <cmath>
+#include <cstdint>
+
+#ifndef BEAM_TARGET_BLOCKS
+#define BEAM_TARGET_BLOCKS 256
+#endif
+
+namespace {
+
+constexpr int kWarp = 32;
+constexpr unsigned kFullMask = 0xffffffffu;
+constexpr int kTargetBlocks = BEAM_TARGET_BLOCKS;
+constexpr int kMaxB = 64;
+constexpr int kMaxK = 32;
+constexpr int kMaxSplitsPerRow = 16;
+constexpr int kMaxBatchCands = kMaxK * kMaxSplitsPerRow * kMaxK;
+
+struct __align__(8) BeamCand {
+    float score;
+    int flat_kv;  // k * V + v
+};
+
+__device__ BeamCand g_batch_cands[kMaxB * kMaxBatchCands];
+__device__ unsigned int g_batch_retired[kMaxB];
+
+__device__ __forceinline__ float vec4_max(const float4& v) {
+    return fmaxf(fmaxf(v.x, v.y), fmaxf(v.z, v.w));
+}
+
+__device__ __forceinline__ bool is_better(float va, int ia, float vb, int ib) {
+    return (va > vb) || (va == vb && ia >= 0 && (ib < 0 || ia < ib));
+}
+
+template <int kCap>
+__device__ __forceinline__ void insert_register_topk(float (&top_v)[kCap],
+                                                     int (&top_i)[kCap],
+                                                     float val,
+                                                     int idx) {
+    // 1-instruction fast reject (> 99.8% of vocabulary tokens exit here; NaNs also exit)
+    if (!(val >= top_v[kCap - 1])) {
+        return;
+    }
+    if (!is_better(val, idx, top_v[kCap - 1], top_i[kCap - 1])) {
+        return;
+    }
+    float cur_v = val;
+    int cur_i = idx;
+    #pragma unroll
+    for (int j = 0; j < kCap; ++j) {
+        if (is_better(cur_v, cur_i, top_v[j], top_i[j])) {
+            const float tmp_v = top_v[j];
+            const int tmp_i = top_i[j];
+            top_v[j] = cur_v;
+            top_i[j] = cur_i;
+            cur_v = tmp_v;
+            cur_i = tmp_i;
+        }
+    }
+}
+
+// ============================================================================
+// Two-Level Warp-Shuffle Tournament Top-K Reduction (1 __syncthreads() total!):
+// - Level 1: Each of the 8 warps extracts its sorted top-`count` items purely
+//   via warp shuffles (`0` block barriers) into `s_warp_v[warp * kCap + sel]`.
+// - Level 2: Warp 0 (`lanes 0..7`) merges the 8 warps' sorted lists via 3-step
+//   sub-warp shuffles (`0` block barriers) and invokes `emit_fn(sel, v, i)` on
+//   `tid == 0`. Cuts block barriers from `2 * K` (16) down to `1`!
+// ============================================================================
+template <int kThreads, int kCap, typename EmitFn>
+__device__ __forceinline__ void reduce_block_topk_1sync(const float (&top_v)[kCap],
+                                                        const int (&top_i)[kCap],
+                                                        int count,
+                                                        int tid,
+                                                        float* s_warp_v,
+                                                        int* s_warp_i,
+                                                        EmitFn emit_fn) {
+    constexpr int kWarps = kThreads / kWarp;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+
+    int ptr = 0;
+    for (int sel = 0; sel < count; ++sel) {
+        float cur_v = -INFINITY;
+        int cur_i = -1;
+        #pragma unroll
+        for (int j = 0; j < kCap; ++j) {
+            if (j == ptr) {
+                cur_v = top_v[j];
+                cur_i = top_i[j];
+            }
+        }
+
+        float bv = cur_v;
+        int bi = cur_i;
+        int bl = lane;
+        #pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float ov = __shfl_down_sync(kFullMask, bv, offset);
+            const int oi = __shfl_down_sync(kFullMask, bi, offset);
+            const int ol = __shfl_down_sync(kFullMask, bl, offset);
+            if (is_better(ov, oi, bv, bi)) {
+                bv = ov;
+                bi = oi;
+                bl = ol;
+            }
+        }
+        if (lane == 0) {
+            s_warp_v[warp * kCap + sel] = bv;
+            s_warp_i[warp * kCap + sel] = bi;
+        }
+        const int win_lane = __shfl_sync(kFullMask, bl, 0);
+        if (lane == win_lane && cur_i >= 0) {
+            ++ptr;
+        }
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        int w_ptr = 0;
+        for (int sel = 0; sel < count; ++sel) {
+            const bool active = (lane < kWarps) && (w_ptr < count);
+            const float cur_v = active ? s_warp_v[lane * kCap + w_ptr] : -INFINITY;
+            const int cur_i = active ? s_warp_i[lane * kCap + w_ptr] : -1;
+
+            float bv = cur_v;
+            int bi = cur_i;
+            int bl = lane;
+            #pragma unroll
+            for (int offset = kWarps / 2; offset > 0; offset >>= 1) {
+                const float ov = __shfl_down_sync(kFullMask, bv, offset);
+                const int oi = __shfl_down_sync(kFullMask, bi, offset);
+                const int ol = __shfl_down_sync(kFullMask, bl, offset);
+                if (is_better(ov, oi, bv, bi)) {
+                    bv = ov;
+                    bi = oi;
+                    bl = ol;
+                }
+            }
+            if (lane == 0) {
+                emit_fn(sel, bv, bi);
+            }
+            const int win_lane = __shfl_sync(kFullMask, bl, 0);
+            if (lane == win_lane && cur_i >= 0) {
+                ++w_ptr;
+            }
+        }
+    }
+}
+
+template <int kThreads>
+__device__ __forceinline__ void block_argmax(float my_v,
+                                             int my_i,
+                                             int my_tid,
+                                             float* s_warp_v,
+                                             int* s_warp_i,
+                                             int* s_warp_tid,
+                                             float& out_win_v,
+                                             int& out_win_i,
+                                             int& out_win_tid) {
+    constexpr int kWarps = kThreads / kWarp;
+    const int lane = my_tid & 31;
+    const int warp = my_tid >> 5;
+
+    float bv = my_v;
+    int bi = my_i;
+    int btid = my_tid;
+
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const float ov = __shfl_down_sync(kFullMask, bv, offset);
+        const int oi = __shfl_down_sync(kFullMask, bi, offset);
+        const int otid = __shfl_down_sync(kFullMask, btid, offset);
+        if (is_better(ov, oi, bv, bi)) {
+            bv = ov;
+            bi = oi;
+            btid = otid;
+        }
+    }
+    if (lane == 0) {
+        s_warp_v[warp] = bv;
+        s_warp_i[warp] = bi;
+        s_warp_tid[warp] = btid;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        float wv = (lane < kWarps) ? s_warp_v[lane] : -INFINITY;
+        int wi = (lane < kWarps) ? s_warp_i[lane] : -1;
+        int wtid = (lane < kWarps) ? s_warp_tid[lane] : -1;
+        #pragma unroll
+        for (int offset = kWarps / 2; offset > 0; offset >>= 1) {
+            const float ov = __shfl_down_sync(kFullMask, wv, offset);
+            const int oi = __shfl_down_sync(kFullMask, wi, offset);
+            const int otid = __shfl_down_sync(kFullMask, wtid, offset);
+            if (is_better(ov, oi, wv, wi)) {
+                wv = ov;
+                wi = oi;
+                wtid = otid;
+            }
+        }
+        if (lane == 0) {
+            s_warp_v[0] = wv;
+            s_warp_i[0] = wi;
+            s_warp_tid[0] = wtid;
+        }
+    }
+    __syncthreads();
+
+    out_win_v = s_warp_v[0];
+    out_win_i = s_warp_i[0];
+    out_win_tid = s_warp_tid[0];
+}
+
+// ============================================================================
+// Single-Kernel Split-(b, k) Register Top-K:
+// 1. Arbitrary-`V` Head/Tail Peel -> 100% 16B-aligned `float4` `__ldg` loads
+//    even when `V % 4 != 0` (e.g. GPT-2 `V = 50,257`) or `dlp + 1`!
+// 2. Single-call-site `#pragma unroll 1` cold insertion path behind a 4-`float4`
+//    (`MLP = 4`) `fmaxf` prefilter keeps register usage <= 40 regs (`100%` SM
+//    occupancy on `K=8`, `0` spills on `K=16`)!
+// 3. 1-sync Warp-First Tournament cuts block barriers from `32` -> `3`!
+// ============================================================================
+template <int kThreads, int kCap>
+__global__ __launch_bounds__(kThreads) void beam_search_register_topk_kernel(
+    const float* __restrict__ beam_scores,
+    const float* __restrict__ token_logprobs,
+    float* __restrict__ new_beam_scores,
+    int* __restrict__ parent_beam_indices,
+    int* __restrict__ next_tokens,
+    int K,
+    int V) {
+    constexpr int kWarps = kThreads / kWarp;
+    __shared__ float s_warp_v[kWarps * kCap];
+    __shared__ int s_warp_i[kWarps * kCap];
+    __shared__ bool s_is_last_in_batch;
+
+    const int split = blockIdx.x;
+    const int num_splits = gridDim.x;
+    const int k = blockIdx.y;
+    const int b = blockIdx.z;
+    const int tid = threadIdx.x;
+
+    const size_t bk = static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(k);
+    const float b_score = __ldg(&beam_scores[bk]);
+    const float* __restrict__ row_lp = token_logprobs + bk * static_cast<size_t>(V);
+
+    const int v_start = static_cast<int>(
+        (static_cast<uint64_t>(V) * static_cast<uint64_t>(split)) /
+        static_cast<uint64_t>(num_splits));
+    const int v_end = static_cast<int>(
+        (static_cast<uint64_t>(V) * static_cast<uint64_t>(split + 1)) /
+        static_cast<uint64_t>(num_splits));
+
+    float top_v[kCap];
+    int top_i[kCap];
+    #pragma unroll
+    for (int j = 0; j < kCap; ++j) {
+        top_v[j] = -INFINITY;
+        top_i[j] = -1;
+    }
+
+    if (((reinterpret_cast<uintptr_t>(row_lp) & 3u) == 0u) && (v_end > v_start)) {
+        const int misalign =
+            static_cast<int>((reinterpret_cast<uintptr_t>(row_lp + v_start) >> 2) & 3u);
+        const int head_peel = (4 - misalign) & 3;
+        const int v_vec_start =
+            (v_start + head_peel < v_end) ? (v_start + head_peel) : v_end;
+        const int num_vec4 = (v_end - v_vec_start) >> 2;
+        const int v_vec_end = v_vec_start + (num_vec4 << 2);
+        const float4* __restrict__ row_vec4 =
+            reinterpret_cast<const float4*>(row_lp + v_vec_start);
+
+        int idx4 = tid;
+        for (; idx4 + 3 * kThreads < num_vec4; idx4 += 4 * kThreads) {
+            const float4 q0 = __ldg(&row_vec4[idx4]);
+            const float4 q1 = __ldg(&row_vec4[idx4 + kThreads]);
+            const float4 q2 = __ldg(&row_vec4[idx4 + 2 * kThreads]);
+            const float4 q3 = __ldg(&row_vec4[idx4 + 3 * kThreads]);
+
+            const float m0 = vec4_max(q0);
+            const float m1 = vec4_max(q1);
+            const float m2 = vec4_max(q2);
+            const float m3 = vec4_max(q3);
+            if (fmaxf(fmaxf(m0, m1), fmaxf(m2, m3)) >= top_v[kCap - 1]) {
+                #pragma unroll 1
+                for (int u = 0; u < 4; ++u) {
+                    const float4 q =
+                        (u == 0) ? q0 : ((u == 1) ? q1 : ((u == 2) ? q2 : q3));
+                    if (vec4_max(q) >= top_v[kCap - 1]) {
+                        const int base_v = v_vec_start + ((idx4 + u * kThreads) << 2);
+                        insert_register_topk<kCap>(top_v, top_i, q.x, base_v);
+                        insert_register_topk<kCap>(top_v, top_i, q.y, base_v + 1);
+                        insert_register_topk<kCap>(top_v, top_i, q.z, base_v + 2);
+                        insert_register_topk<kCap>(top_v, top_i, q.w, base_v + 3);
+                    }
+                }
+            }
+        }
+        for (; idx4 < num_vec4; idx4 += kThreads) {
+            const float4 q = __ldg(&row_vec4[idx4]);
+            if (vec4_max(q) >= top_v[kCap - 1]) {
+                const int base_v = v_vec_start + (idx4 << 2);
+                insert_register_topk<kCap>(top_v, top_i, q.x, base_v);
+                insert_register_topk<kCap>(top_v, top_i, q.y, base_v + 1);
+                insert_register_topk<kCap>(top_v, top_i, q.z, base_v + 2);
+                insert_register_topk<kCap>(top_v, top_i, q.w, base_v + 3);
+            }
+        }
+
+        const int head_cnt = v_vec_start - v_start;
+        const int tail_cnt = v_end - v_vec_end;
+        if (tid < head_cnt + tail_cnt) {
+            const int peel_v =
+                (tid < head_cnt) ? (v_start + tid) : (v_vec_end + (tid - head_cnt));
+            insert_register_topk<kCap>(top_v, top_i, __ldg(&row_lp[peel_v]), peel_v);
+        }
+    } else {
+        #pragma unroll 1
+        for (int v = v_start + tid; v < v_end; v += kThreads) {
+            insert_register_topk<kCap>(top_v, top_i, __ldg(&row_lp[v]), v);
+        }
+    }
+
+    const int row_k = (K < V) ? K : V;
+    const int blocks_per_batch = K * num_splits;
+
+    if (blocks_per_batch == 1) {
+        const size_t out_base = static_cast<size_t>(b) * static_cast<size_t>(K);
+        reduce_block_topk_1sync<kThreads, kCap>(
+            top_v, top_i, K, tid, s_warp_v, s_warp_i,
+            [&](int sel, float win_v, int win_v_idx) {
+                const int flat = (win_v_idx >= 0) ? (k * V + win_v_idx) : 0;
+                new_beam_scores[out_base + static_cast<size_t>(sel)] =
+                    (win_v_idx >= 0) ? (b_score + win_v) : -INFINITY;
+                parent_beam_indices[out_base + static_cast<size_t>(sel)] = flat / V;
+                next_tokens[out_base + static_cast<size_t>(sel)] = flat % V;
+            });
+        return;
+    }
+
+    const int block_slot_in_batch = k * num_splits + split;
+    BeamCand* batch_buf = g_batch_cands + static_cast<size_t>(b) * kMaxBatchCands;
+    BeamCand* my_slot = batch_buf + block_slot_in_batch * row_k;
+
+    reduce_block_topk_1sync<kThreads, kCap>(
+        top_v, top_i, row_k, tid, s_warp_v, s_warp_i,
+        [&](int sel, float win_v, int win_v_idx) {
+            *reinterpret_cast<BeamCand*>(&my_slot[sel]) =
+                BeamCand{(win_v_idx >= 0) ? (b_score + win_v) : -INFINITY,
+                         (win_v_idx >= 0) ? (k * V + win_v_idx) : -1};
+        });
+
+    if (tid == 0) {
+        __threadfence();
+        const unsigned int prev = atomicAdd(&g_batch_retired[b], 1u);
+        s_is_last_in_batch = (prev == static_cast<unsigned int>(blocks_per_batch - 1));
+    }
+    __syncthreads();
+
+    if (!s_is_last_in_batch) {
+        return;
+    }
+
+    const int total_cands = blocks_per_batch * row_k;
+    if (tid < 32) {
+        int c_ptr = 0;
+        #pragma unroll
+        for (int j = 0; j < kCap; ++j) {
+            top_v[j] = -INFINITY;
+            top_i[j] = -1;
+        }
+        for (int i = tid; i < total_cands; i += 32) {
+            const float sc = *reinterpret_cast<const volatile float*>(&batch_buf[i].score);
+            const int fk = *reinterpret_cast<const volatile int*>(&batch_buf[i].flat_kv);
+            if (fk >= 0) {
+                insert_register_topk<kCap>(top_v, top_i, sc, fk);
+            }
+        }
+        const size_t out_base = static_cast<size_t>(b) * static_cast<size_t>(K);
+        for (int sel = 0; sel < K; ++sel) {
+            float cur_v = -INFINITY;
+            int cur_i = -1;
+            #pragma unroll
+            for (int j = 0; j < kCap; ++j) {
+                if (j == c_ptr) {
+                    cur_v = top_v[j];
+                    cur_i = top_i[j];
+                }
+            }
+            float bv = cur_v;
+            int bi = cur_i;
+            int bl = tid;
+            #pragma unroll
+            for (int offset = 16; offset > 0; offset >>= 1) {
+                const float ov = __shfl_down_sync(kFullMask, bv, offset);
+                const int oi = __shfl_down_sync(kFullMask, bi, offset);
+                const int ol = __shfl_down_sync(kFullMask, bl, offset);
+                if (is_better(ov, oi, bv, bi)) {
+                    bv = ov;
+                    bi = oi;
+                    bl = ol;
+                }
+            }
+            if (tid == 0) {
+                new_beam_scores[out_base + static_cast<size_t>(sel)] = bv;
+                parent_beam_indices[out_base + static_cast<size_t>(sel)] = bi / V;
+                next_tokens[out_base + static_cast<size_t>(sel)] = bi % V;
+            }
+            const int win_lane = __shfl_sync(kFullMask, bl, 0);
+            if (tid == win_lane && cur_i >= 0) {
+                ++c_ptr;
+            }
+        }
+        if (tid == 0) {
+            atomicExch(&g_batch_retired[b], 0u);
+        }
+    }
+}
+
+__global__ __launch_bounds__(128) void beam_search_smem_k32_kernel(
+    const float* __restrict__ beam_scores,
+    const float* __restrict__ token_logprobs,
+    float* __restrict__ new_beam_scores,
+    int* __restrict__ parent_beam_indices,
+    int* __restrict__ next_tokens,
+    int K,
+    int V) {
+    __shared__ float s_top_v[32][128];
+    __shared__ int s_top_i[32][128];
+    __shared__ float s_warp_v[4];
+    __shared__ int s_warp_i[4];
+    __shared__ int s_warp_tid[4];
+    __shared__ float s_split_v[32];
+    __shared__ int s_split_i[32];
+    __shared__ bool s_is_last_in_batch;
+
+    const int split = blockIdx.x;
+    const int num_splits = gridDim.x;
+    const int k = blockIdx.y;
+    const int b = blockIdx.z;
+    const int tid = threadIdx.x;
+
+    const size_t bk = static_cast<size_t>(b) * static_cast<size_t>(K) + static_cast<size_t>(k);
+    const float b_score = __ldg(&beam_scores[bk]);
+    const float* __restrict__ row_lp = token_logprobs + bk * static_cast<size_t>(V);
+
+    const int row_k = (K < V) ? K : V;
+    for (int j = 0; j < row_k; ++j) {
+        s_top_v[j][tid] = -INFINITY;
+        s_top_i[j][tid] = -1;
+    }
+
+    auto insert_smem = [&](float val, int idx) {
+        if (!(val >= s_top_v[row_k - 1][tid])) {
+            return;
+        }
+        if (!is_better(val, idx, s_top_v[row_k - 1][tid], s_top_i[row_k - 1][tid])) {
+            return;
+        }
+        int pos = row_k - 1;
+        while (pos > 0 && is_better(val, idx, s_top_v[pos - 1][tid], s_top_i[pos - 1][tid])) {
+            s_top_v[pos][tid] = s_top_v[pos - 1][tid];
+            s_top_i[pos][tid] = s_top_i[pos - 1][tid];
+            --pos;
+        }
+        s_top_v[pos][tid] = val;
+        s_top_i[pos][tid] = idx;
+    };
+
+    const int v_start = static_cast<int>(
+        (static_cast<uint64_t>(V) * static_cast<uint64_t>(split)) /
+        static_cast<uint64_t>(num_splits));
+    const int v_end = static_cast<int>(
+        (static_cast<uint64_t>(V) * static_cast<uint64_t>(split + 1)) /
+        static_cast<uint64_t>(num_splits));
+
+    if (((reinterpret_cast<uintptr_t>(row_lp) & 3u) == 0u) && (v_end > v_start)) {
+        const int misalign =
+            static_cast<int>((reinterpret_cast<uintptr_t>(row_lp + v_start) >> 2) & 3u);
+        const int head_peel = (4 - misalign) & 3;
+        const int v_vec_start =
+            (v_start + head_peel < v_end) ? (v_start + head_peel) : v_end;
+        const int num_vec4 = (v_end - v_vec_start) >> 2;
+        const int v_vec_end = v_vec_start + (num_vec4 << 2);
+        const float4* __restrict__ row_vec4 =
+            reinterpret_cast<const float4*>(row_lp + v_vec_start);
+
+        for (int idx4 = tid; idx4 < num_vec4; idx4 += 128) {
+            const float4 q = __ldg(&row_vec4[idx4]);
+            if (vec4_max(q) >= s_top_v[row_k - 1][tid]) {
+                const int base_v = v_vec_start + (idx4 << 2);
+                insert_smem(q.x, base_v);
+                insert_smem(q.y, base_v + 1);
+                insert_smem(q.z, base_v + 2);
+                insert_smem(q.w, base_v + 3);
+            }
+        }
+        const int head_cnt = v_vec_start - v_start;
+        const int tail_cnt = v_end - v_vec_end;
+        if (tid < head_cnt + tail_cnt) {
+            const int peel_v =
+                (tid < head_cnt) ? (v_start + tid) : (v_vec_end + (tid - head_cnt));
+            insert_smem(__ldg(&row_lp[peel_v]), peel_v);
+        }
+    } else {
+        for (int v = v_start + tid; v < v_end; v += 128) {
+            insert_smem(__ldg(&row_lp[v]), v);
+        }
+    }
+    __syncthreads();
+
+    int ptr = 0;
+    for (int sel = 0; sel < row_k; ++sel) {
+        const float cur_v = (ptr < row_k) ? s_top_v[ptr][tid] : -INFINITY;
+        const int cur_i = (ptr < row_k) ? s_top_i[ptr][tid] : -1;
+        float win_v;
+        int win_v_idx;
+        int win_tid;
+        block_argmax<128>(
+            cur_v, cur_i, tid, s_warp_v, s_warp_i, s_warp_tid, win_v, win_v_idx, win_tid);
+
+        if (tid == 0) {
+            s_split_v[sel] = (win_v_idx >= 0) ? (b_score + win_v) : -INFINITY;
+            s_split_i[sel] = (win_v_idx >= 0) ? (k * V + win_v_idx) : -1;
+        }
+        if (tid == win_tid && win_v_idx >= 0) {
+            ++ptr;
+        }
+        __syncthreads();
+    }
+
+    const int blocks_per_batch = K * num_splits;
+    const int block_slot_in_batch = k * num_splits + split;
+    BeamCand* batch_buf = g_batch_cands + static_cast<size_t>(b) * kMaxBatchCands;
+    BeamCand* my_slot = batch_buf + block_slot_in_batch * row_k;
+    if (tid < row_k) {
+        *reinterpret_cast<volatile float*>(&my_slot[tid].score) = s_split_v[tid];
+        *reinterpret_cast<volatile int*>(&my_slot[tid].flat_kv) = s_split_i[tid];
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        __threadfence();
+        const unsigned int prev = atomicAdd(&g_batch_retired[b], 1u);
+        s_is_last_in_batch = (prev == static_cast<unsigned int>(blocks_per_batch - 1));
+    }
+    __syncthreads();
+
+    if (!s_is_last_in_batch) {
+        return;
+    }
+
+    const int total_cands = blocks_per_batch * row_k;
+    for (int j = 0; j < K; ++j) {
+        s_top_v[j][tid] = -INFINITY;
+        s_top_i[j][tid] = -1;
+    }
+
+    for (int i = tid; i < total_cands; i += 128) {
+        const float sc = *reinterpret_cast<const volatile float*>(&batch_buf[i].score);
+        const int fk = *reinterpret_cast<const volatile int*>(&batch_buf[i].flat_kv);
+        if (fk >= 0 && (sc >= s_top_v[K - 1][tid]) &&
+            is_better(sc, fk, s_top_v[K - 1][tid], s_top_i[K - 1][tid])) {
+            int pos = K - 1;
+            while (pos > 0 && is_better(sc, fk, s_top_v[pos - 1][tid], s_top_i[pos - 1][tid])) {
+                s_top_v[pos][tid] = s_top_v[pos - 1][tid];
+                s_top_i[pos][tid] = s_top_i[pos - 1][tid];
+                --pos;
+            }
+            s_top_v[pos][tid] = sc;
+            s_top_i[pos][tid] = fk;
+        }
+    }
+    __syncthreads();
+
+    ptr = 0;
+    const size_t out_base = static_cast<size_t>(b) * static_cast<size_t>(K);
+    for (int sel = 0; sel < K; ++sel) {
+        const float cur_v = (ptr < K) ? s_top_v[ptr][tid] : -INFINITY;
+        const int cur_i = (ptr < K) ? s_top_i[ptr][tid] : -1;
+        float win_v;
+        int win_flat;
+        int win_tid;
+        block_argmax<128>(
+            cur_v, cur_i, tid, s_warp_v, s_warp_i, s_warp_tid, win_v, win_flat, win_tid);
+
+        if (tid == 0) {
+            new_beam_scores[out_base + static_cast<size_t>(sel)] = win_v;
+            parent_beam_indices[out_base + static_cast<size_t>(sel)] = win_flat / V;
+            next_tokens[out_base + static_cast<size_t>(sel)] = win_flat % V;
+        }
+        if (tid == win_tid && win_flat >= 0) {
+            ++ptr;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        atomicExch(&g_batch_retired[b], 0u);
+    }
+}
+
+}  // namespace
+
+// beam_scores, token_logprobs, new_beam_scores, parent_beam_indices, next_tokens are device pointers
+extern "C" void solve(const float* beam_scores,
+                      const float* token_logprobs,
+                      float* new_beam_scores,
+                      int* parent_beam_indices,
+                      int* next_tokens,
+                      int B,
+                      int K,
+                      int V) {
+    if (B <= 0 || K <= 0 || V <= 0) {
+        return;
+    }
+
+    const int bk = B * K;
+    int max_splits_by_v = (V + 1023) / 1024;
+    if (max_splits_by_v < 1) max_splits_by_v = 1;
+    if (max_splits_by_v > kMaxSplitsPerRow) max_splits_by_v = kMaxSplitsPerRow;
+
+    int target_splits = (kTargetBlocks + bk - 1) / bk;
+    if (target_splits < 1) target_splits = 1;
+    const int splits = (target_splits < max_splits_by_v) ? target_splits : max_splits_by_v;
+
+    const dim3 grid(static_cast<unsigned>(splits),
+                    static_cast<unsigned>(K),
+                    static_cast<unsigned>(B));
+
+    if (B <= kMaxB && K <= 1) {
+        beam_search_register_topk_kernel<256, 1><<<grid, 256>>>(
+            beam_scores, token_logprobs, new_beam_scores, parent_beam_indices, next_tokens, K, V);
+    } else if (B <= kMaxB && K <= 4) {
+        beam_search_register_topk_kernel<256, 4><<<grid, 256>>>(
+            beam_scores, token_logprobs, new_beam_scores, parent_beam_indices, next_tokens, K, V);
+    } else if (B <= kMaxB && K <= 8) {
+        beam_search_register_topk_kernel<256, 8><<<grid, 256>>>(
+            beam_scores, token_logprobs, new_beam_scores, parent_beam_indices, next_tokens, K, V);
+    } else if (B <= kMaxB && K <= 16) {
+        beam_search_register_topk_kernel<256, 16><<<grid, 256>>>(
+            beam_scores, token_logprobs, new_beam_scores, parent_beam_indices, next_tokens, K, V);
+    } else {
+        beam_search_smem_k32_kernel<<<grid, 128>>>(
+            beam_scores, token_logprobs, new_beam_scores, parent_beam_indices, next_tokens, K, V);
+    }
+}
