@@ -11,7 +11,7 @@
 
 ## 索引
 
-[简单 · 13 题](#简单题导览)　·　[中等 · 61 题](#中等题导览)　·　[困难 · 14 题](#困难题导览)
+[简单 · 13 题](#简单题导览)　·　[中等 · 63 题](#中等题导览)　·　[困难 · 15 题](#困难题导览)
 
 <a name="简单题"></a>
 
@@ -47,7 +47,7 @@
 | [INT4 Weight-Only Quantized MatMul](docs/challenges/int4-weight-only-quantized-matmul.md) | [Adder Transformer Inference](docs/challenges/adder-transformer-inference.md) |
 | [Matrix Power](docs/challenges/matrix-power.md) | [INT8 KV-Cache Attention](docs/challenges/int8-kv-cache-attention.md) |
 | [Multi-LoRA Batched Linear](docs/challenges/multi-lora-batched-linear.md) | [Split-KV Attention Reduction](docs/challenges/split-kv-attention-reduction.md) |
-| | [SwiGLU MLP Block](docs/challenges/swiglu-mlp-block.md) |
+| [Subarray Sum](docs/challenges/subarray-sum.md) | [SwiGLU MLP Block](docs/challenges/swiglu-mlp-block.md) |
 
 | 归约、扫描与选择 | 空间算子与邻域计算 |
 | --- | --- |
@@ -62,6 +62,7 @@
 | [Max Subarray Sum](docs/challenges/max-subarray-sum.md) | [Nearest Neighbor](docs/challenges/nearest-neighbor.md) |
 | [Top-K Selection](docs/challenges/top-k-selection.md) |  |
 | [Top-p Sampling](docs/challenges/top-p-sampling.md) |  |
+| [Integral Image](docs/challenges/integral-image.md) | |
 
 | 归一化与概率 | 训练与优化 |
 | --- | --- |
@@ -87,3 +88,4 @@
 | <a name="gpt-2-transformer-block"></a>[GPT-2 Transformer Block](docs/challenges/gpt-2-transformer-block.md) | [Multi Agent Simulation](docs/challenges/multi-agent-simulation.md) |
 | [Fused RMSNorm and W8A8 Linear](docs/challenges/fused-rmsnorm-and-w8a8-linear.md) | |
 | [Llama Transformer Block](docs/challenges/llama-transformer-block.md) | |
+| [Fused RoPE Causal Attention](docs/challenges/fused-rope-causal-attention.md) | |
