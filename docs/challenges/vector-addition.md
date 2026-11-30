@@ -98,4 +98,8 @@ extern "C" void solve(const float* A, const float* B, float* C, int N) {
 ```
 0.05337 ms 80.0th percentile (B200)
 
-加上__restrict__编译选项，并且把尾部另外起了一个kernel避免在主kernel中串行，提高效率。
+第三版给指针加了 `__restrict__`，把尾部处理移出主 kernel，并去掉了 `solve()` 末尾的 `cudaDeviceSynchronize()`。性能测试的 `N = 25,000,000` 能被 4 整除，这个规模只启动主 kernel。
+
+**为什么可以异步返回？** 两个 kernel 都提交到默认流。如果调用方在同一流上校验，校验会排在写入 C 之后。若调用方用 CPU 秒表计时，则结束计时前需要等待 GPU 完成本次工作。仅在开始计时前同步只能清空此前的工作。
+
+两次读取和一次写入合计 300 MB，按 0.05337 ms 折算的有效带宽约为 5.62 TB/s。这个换算本身无法验证平台在哪里停表。两版的 B200 成绩相差 9.70 µs，要量出同步对这段差值的贡献，应固定输入和 kernel，只切换末尾同步，分别测量同一流上 CUDA events 记录的耗时和主机等到结果可用的总耗时。
