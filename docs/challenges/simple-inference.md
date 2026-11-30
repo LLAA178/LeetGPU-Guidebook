@@ -1,5 +1,5 @@
 ### [Simple Inference](https://leetgpu.com/challenges/simple-inference)
-*环境: PyTorch (CUDA)*
+**官方 T4 实测**（2026-11-30）：PyTorch 优化版通过全部测试，耗时 **0.27 ms**，提交时位于第 **35.6** 百分位。
 
 给定已加载到 GPU 上的二维单精度输入张量 `input`（形状 `[batch_size, input_size]`）与训练好的线性模型 `model`（`torch.nn.Linear`，权重 `weight` 形状为 `[output_size, input_size]`，可选偏置 `bias` 形状为 `[output_size]`），执行前向推理 `output = input @ weight.T + bias` 并将结果写入预分配的输出张量 `output`（形状 `[batch_size, output_size]`）。
 
