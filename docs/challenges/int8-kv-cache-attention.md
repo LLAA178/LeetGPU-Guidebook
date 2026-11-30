@@ -67,7 +67,8 @@ for (int s = s_start + group_id; s < s_end; s += NUM_GROUPS) {
 
 > 省了哪一步与实测效果
 - **打满 SM 并行度与合并访存**：Split-KV 把活跃 block 数从 `32` 扩到 `256`，子束 `int4` 访存将 128 字节 KV 行对齐到单次 cache line 事务，彻底消除单字节带宽浪费。
-- **本地实测（T4 GPU0，L2 清空配对计时）**：在官方基准规模（`num_heads=32, seq_len=8192, head_dim=128`）下，平均耗时从 baseline 的 `4.7431 ms`（`14.6 GB/s`）降到优化版的 `0.2422 ms`（`285.8 GB/s`，达到 T4 理论峰值带宽 `320 GB/s` 的 `89.3%`），提速 **`19.58x`**；相对 FP64 CPU 参考实现的最大绝对误差为 `3.621e-07`（全测试集最差 `4.322e-07`）。
+- **本地实测（L2 清空配对计时）**：在官方基准规模（`num_heads=32, seq_len=8192, head_dim=128`）下，平均耗时从 baseline 的 `4.7431 ms`（`14.6 GB/s`）降到优化版的 `0.2422 ms`（`285.8 GB/s`），提速 **`19.58x`**；相对 FP64 CPU 参考实现的最大绝对误差为 `3.621e-07`（全测试集最差 `4.322e-07`）。
+- **平台实测（LeetGPU T4）**：全部测试通过，耗时 **`0.40 ms`**（提交时第 **`95.7`** 百分位）。
 
 完整代码：
 - baseline：[`solutions/transformer/int8_kv_cache_attention_baseline.cu`](../../solutions/transformer/int8_kv_cache_attention_baseline.cu)
