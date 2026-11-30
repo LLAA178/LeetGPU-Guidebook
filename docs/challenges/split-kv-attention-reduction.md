@@ -14,14 +14,16 @@
    - 块内 **4 个 Warp（128 线程）沿 `num_splits` 并行切分（Split-S）**，每个 Warp 的 32 个线程连续读取 `float4`（单次合并访存 `512 B`），最后在共享内存 `s_acc[4][32]` 中归约并向量化写回 `output`，整段主路径仅需 2 次 `__syncthreads()`，零寄存器溢出（0 bytes spill）；
    - 当 `head_dim` 不能被 4 整除或指针未 16 字节对齐时，自动回退到通用标量路径。
 
-**实测结果（本地 T4 GPU0，`num_splits = 128, num_heads = 64, head_dim = 128`，L2 清空配对计时，FP64 参考对拍）**
+**实测结果（本地实测，`num_splits = 128, num_heads = 64, head_dim = 128`，L2 清空配对计时，FP64 参考对拍）**
 
 | 版本 | 最大误差 (`max_abs_err`) | 平均耗时 | 有效带宽 | 加速比 |
 | --- | --- | --- | --- | --- |
 | Baseline（单 Block 标量归约） | `1.733e-07` | `0.0223 ms` (`22.33 us`) | `190.74 GB/s` | `1.00×` |
 | Optimized（Warp 0 LSE + 4-Warp Split-S + `float4`） | `8.836e-08` | `0.0223 ms` (`22.28 us`) | `191.21 GB/s` | `1.00×` |
 
-> 注：本地 T4 GPU0 上 4 MB 连续 `float4` 只读带宽上限实测为 `20.65 us`（`203.16 GB/s`），优化版已达到该规模硬件访存上限的 `94.1%`。
+> 注：本地实测 4 MB 连续 `float4` 只读带宽上限为 `20.65 us`（`203.16 GB/s`），优化版已达到该规模访存上限的 `94.1%`。
+
+**平台实测（LeetGPU T4）**：全部测试通过，耗时 **`0.04 ms`**（提交时第 **`90.9`** 百分位）。
 
 完整代码：
 - 基线版：[`solutions/transformer/split_kv_attention_reduction_baseline.cu`](../../solutions/transformer/split_kv_attention_reduction_baseline.cu)
