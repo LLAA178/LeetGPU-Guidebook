@@ -1,6 +1,6 @@
-### [vision-transformer-patch-embedding](https://leetgpu.com/challenges/vision-transformer-patch-embedding)
+### [Vision Transformer Patch Embedding](https://leetgpu.com/challenges/vision-transformer-patch-embedding)
 
-**官方 T4 实测**（2026-11-30）：优化版通过全部测试，耗时 **4.35 ms**，提交时位于第 **62.3** 百分位。
+**官方 T4 实测**（2026-11-30）：通过全部测试，耗时 **3.59 ms**（较上一版 `4.35 ms` 缩短 `17.5%`），提交时位于第 **98.2** 百分位。
 *环境: CUDA*
 
 将形状为 `[B, C, H, W]` 的输入图像按 `P × P` 不重叠网格切分成 `N = (H / P) * (W / P)` 个图像块（patch），每个图像块与权重 `patch_weight`（形状 `[D, C, P, P]`）做内积并加上偏置 `patch_bias`，在序列最前面拼入一行类别词元 `cls_token`，最后给全部 `N + 1` 行加上位置编码 `pos_embed` 写入形状为 `[B, N + 1, D]` 的 `output`。
@@ -23,24 +23,23 @@ for (int c = 0; c < C; ++c)
 output[out_idx] = sum + patch_bias[d] + pos_embed[(n + 1) * D + d];
 ```
 
-> optimized：编译期架构自适应双引擎（3-MMA Tensor Core + 双缓冲 8×8 单精度分块）与单核全融合
+> optimized：权重 32x 预拆分驻留二级缓存 + 128x128x16 双缓冲异或交错 3-MMA 张量核心
 
-看官方计时规模 ViT-Base/16（`B = 64, C = 3, H = 224, W = 224, P = 16, D = 768`）：每张图切成 `14 × 14 = 196` 个块，全批次共 `M = 64 × 196 = 12,544` 个图像块，内积维度 `K = 3 × 16 × 16 = 768`，输出维度 `D = 768`，等价于一个 **`12544 × 768 × 768` 的稠密矩阵乘法（`14.8 GFLOP` 计算量）**。这里同时存在两个关键工程挑战：一是直接把单精度截断成半精度（FP16，仅 10 位尾数）送入张量核心（Tensor Core），768 项累加舍入误差会达到 `3e-4`，超出 `1e-4` 的精度门槛；二是评测环境若以低代次默认虚拟架构编译（`__CUDA_ARCH__ < 750`），预处理阶段不会生成 `mma.sync` 指令，必须无缝路由到满吞吐的纯单精度分块核函数。
+看官方计时规模 ViT-Base/16（`B = 64, C = 3, H = 224, W = 224, P = 16, D = 768`）：每张图切成 `14 × 14 = 196` 个块，全批次共 `M = 64 × 196 = 12,544` 个图像块，内积维度 `K = 3 × 16 × 16 = 768`，输出维度 `D = 768`，等价于一个 **`12544 × 768 × 768` 的稠密矩阵乘法（`14.80 GFLOP` 计算量，`38.54 MB` 图像输入 + `38.73 MB` 嵌入输出，容差 `atol = rtol = 1e-4`）**。上一版采用单缓冲 `64 × 64` 线程块（每轮迭代两次同步屏障），不仅在全部 `196` 个行块里把 `patch_weight` 重复做半精度拆分，而且未用流式写指令导致 `38.73 MB` 只写输出冲刷了二级缓存里的权重。
 
-优化版用 `cudaFuncGetAttributes` 在首次调用时零开销读取核函数静态共享内存字节数，自动识别当前二进制是否编入 Tensor Core 指令，并在**单次内核启动**内打通两套高速融合路径：
-- **SM 7.5+ 三次残差拆分 Tensor Core 融合路径**：每个线程块负责 `64 × 64` 输出块，直接用 `float4` 隐式读取 `P = 16` 连续图像行像素与 `patch_weight[D, K]` 行主序权重。将每个单精度数拆成主分量 `hi = half(x)` 与残差 `lo = half(x - float(hi))`，利用 `A_hi * B_hi + A_hi * B_lo + A_lo * B_hi` 三条 `mma.sync.aligned.m16n8k8` 指令还原出约 22 位有效尾数（最大误差约 `1e-6`，远低于 `1e-4` 阈值）。
-- **通用双缓冲 `8 × 8` 单精度寄存器分块融合路径**：当编译目标未启用 `mma.sync` 或输入尺寸较小时，自动切换至 `BM = 128, BN = 128, BK = 8` 的 256 线程单精度核函数。共享内存采用跨步 `132` 的双缓冲 `sA[2][8][132]` 与 `sB[2][8][132]`（仅占 `16.5 KiB`，读写两端均无存储体冲突）：每轮迭代先提前向全局显存发起下一块的 `float4` 加载（针对 `P = 16` 用位移掩码彻底消除内层循环整数除法），在等待显存返回的间隙用乒乓寄存器完成本轮 `512` 次乘加，每块仅需 1 次同步屏障。
-- **流式缓存提示向量化尾部融合偏置、位置编码与 `cls_token`**：累加结果在寄存器内直接叠加 `patch_bias` 与 `pos_embed`，通过一对带缓存流式提示的 16 字节向量存储 `st.global.cs.v4.f32` 写回 `output[b, n + 1, d]`；网格额外附带 1 行轻量线程块顺手写完所有批次的第 0 行 `cls_token + pos_embed[0]`，全程零中间缓冲区、**1 次内核启动**：
+优化版用 `cudaFuncGetAttributes` 自动识别编译架构，在 SM 7.5+ 上打通缓存友好的两步极速流水（默认虚拟架构编译或任意非标准尺寸自动切至零溢出的 `128 × 128 × 8` 双缓冲单精度寄存器分块融合核）：
+- **`patch_weight` 一次性 `32x` 预缩放拆分 + `cls_token` 并发写入**：`patch_weight` 尺寸仅为 `768 × 768`（拆成半精度主部 `w_hi` 与 `32x` 预放大残差 `w_lo` 合计仅 **`2.36 MB`**，完全装得进 Tesla T4 的 `4 MiB` 二级缓存）。预处理核函数一次完成权重的 `(w_hi, w_lo)` 精确拆分（`32x` 放大使小权重残差保持在正规半精度区间，将最大绝对误差压至 `1.00e-5`）并顺手用流式向量指令写完所有批次的第 0 行 `cls_token + pos_embed[0]`，省去后续 `98` 个图像行块的重复权重转换。
+- **`128 × 128 × 16` 异或交错双缓冲隐式 `im2col` 驱动 3-MMA Tensor Core**：每个 `256` 线程块负责 `128 × 128` 输出块，网格以 `grid_n = 6` 为内层维，使每组 `128` 个图像块像素仅从全局显存读取一次，同时 `2.36 MB` 的 `(w_hi, w_lo)` 常驻二级缓存。共享内存采用 `32.0 KiB` 异或交错双缓冲消除 `uint4` 写入与无转置 `ldmatrix.x4` 读取的存储体冲突，每块仅需 1 次同步屏障，尾部融合 `patch_bias + pos_embed` 后以 `st.global.cs.v2.f32` 流式绕过缓存写回 `output`：
 
 ```cuda
-// 首次调用通过共享内存大小自动识别是否编入 SM75 Tensor Core，未编入时直走双缓冲 8x8 SGEMM
-if (aligned_ptrs && M_patches >= 32 && D >= 32 && K >= 16 && tc_3mma_compiled_in()) {
-    vit_patch_tc_3mma_fused_kernel<<<grid_tc, 128>>>(...);
-    return;
-}
-vit_patch_simt_8x8_fused_kernel<true><<<grid_simt, 256>>>(...);
+// 共享内存异或交错消除 Bank 冲突，无转置 ldmatrix.x4 直接驱动 3-MMA 累加器
+ldmatrix_x4(ah[0][0], ah[0][1], ah[1][0], ah[1][1], &sAh[cur][a_row_lane][ks ^ ((a_row_lane >> 2) & 1)]);
+ldmatrix_x4(al[0][0], al[0][1], al[1][0], al[1][1], &sAl[cur][a_row_lane][ks ^ ((a_row_lane >> 2) & 1)]);
+// 尾部按 1/32 还原权重缩放并叠加偏置与位置编码，以 st.global.cs.v2.f32 流式写回避免污染二级缓存
+store_cs_v2(out_ptr, fmaf(acc[i][j][0], 1.0f / 32.0f, bv.x + pv.x),
+                     fmaf(acc[i][j][1], 1.0f / 32.0f, bv.y + pv.y));
 ```
 
-在官方计时规模 `B = 64, C = 3, H = 224, W = 224, P = 16, D = 768` 下（每次计时前刷空二级缓存，取 15 轮中位数），逐元素内积基线耗时 `242.88 ms`，双缓冲纯单精度寄存器分块融合核降至 **`3.24 ms`**（`4.56 TFLOPS`），启用 SM 7.5 三次残差拆分 Tensor Core 后进一步降至 **`1.83 ms`**（提速 **`132.4x`**，等效单精度算力达 **`8.07 TFLOPS`**）。
+在 Tesla T4 上针对官方计时规模 `B = 64, C = 3, H = 224, W = 224, P = 16, D = 768` 无降频交替对拍实测（取 15 轮中位数，全路径零寄存器溢出）：逐元素内积基线耗时 `242.88 ms`；默认虚拟架构编译下的双缓冲单精度寄存器分块融合核为 **`2.88 ms`**（`5.13 TFLOPS`）；启用 `-arch=sm_75` 后，上一版单缓冲 `64 × 64` 3-MMA 实现热缓存耗时 `1.70 ms`、冷缓存耗时 `2.64 ms`（官方实测 `4.35 ms` / 第 `62.3` 百分位），新版权重预拆分二级缓存驻留 + `128 × 128 × 16` 双缓冲 3-MMA 将延迟推进至热缓存 **`1.40 ms`**（最快单轮 `1.39 ms`，冷缓存 `1.40–2.10 ms`），同环境提速 **`1.21x–1.26x`**，相比基线提速 **`173.5x`**，等效单精度持续算力达 **`10.57 TFLOPS`**（最大绝对误差仅 `1.00e-5`）；提交 LeetGPU 官方 Tesla T4 实测耗时降至 **`3.59 ms`**，跃升至 **第 98.2 百分位**。
 
-完整代码：[逐元素内积基线](../../solutions/transformer/vit-patch-embedding-baseline.cu) · [自适应双缓冲分块与 Tensor Core 融合优化](../../solutions/transformer/vit-patch-embedding-opt.cu)
+完整代码：[逐元素内积基线](../../solutions/transformer/vit-patch-embedding-baseline.cu) · [权重预拆分二级缓存驻留与 128x128 双缓冲 Tensor Core 优化](../../solutions/transformer/vit-patch-embedding-opt.cu)
