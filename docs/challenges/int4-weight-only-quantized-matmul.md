@@ -67,6 +67,11 @@ __device__ __forceinline__ uint4 dequant_u32_to_half8(uint32_t q, __half scale) 
 }
 ```
 
+> 实测效果
+
+- **本地实测（`M=N=K=4096, group_size=128`，L2 清空配对计时）**：平均耗时从 baseline 的 `939.958 ms` 降到优化版的 `7.064 ms`（`19.46 TFLOPS`，提速 **`133.1x`**；稳态频率下 `10.765 ms` / `87.3x`），官方样例最大绝对误差 `0.000000`。
+- **平台实测（LeetGPU T4）**：全部测试通过，耗时 **`8.20 ms`**（提交时第 **`98.5`** 百分位）。
+
 完整代码：
 - [baseline](../../solutions/matmul/int4_weight_only_quantized_matmul_baseline.cu)
 - [optimized](../../solutions/matmul/int4_weight_only_quantized_matmul_opt.cu)
