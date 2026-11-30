@@ -11,7 +11,7 @@
 
 ## 索引
 
-[简单 · 19 题](#简单题导览)　·　[中等 · 92 题](#中等题导览)　·　[困难 · 35 题](#困难题导览)
+[简单 · 20 题](#简单题导览)　·　[中等 · 92 题](#中等题导览)　·　[困难 · 35 题](#困难题导览)
 
 <a name="简单题"></a>
 
@@ -27,7 +27,7 @@
 | <a name="value-clipping"></a>[Value Clipping](docs/challenges/value-clipping.md) | <a name="rainbow-table"></a>[Rainbow Table](docs/challenges/rainbow-table.md) |
 | [Interleave Arrays](docs/challenges/interleave-arrays.md) | [GELU Activation](docs/challenges/gelu-activation.md) |
 | [Matrix Addition](docs/challenges/matrix-addition.md) | [RGB to Grayscale](docs/challenges/rgb-to-grayscale.md) |
-| | [Sigmoid Activation](docs/challenges/sigmoid-activation.md) |
+| [Simple Inference](docs/challenges/simple-inference.md) | [Sigmoid Activation](docs/challenges/sigmoid-activation.md) |
 | | [Sigmoid Linear Unit](docs/challenges/sigmoid-linear-unit.md) |
 | | [Swish-Gated Linear Unit](docs/challenges/swish-gated-linear-unit.md) |
 
