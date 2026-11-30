@@ -56,6 +56,7 @@ const float rk2x = fmaf(k2.x, c.x,  k1.x * s.x);
 > 省了哪一步与实测效果
 - **省去独立的 RoPE 读写趟**：传统做法需要先跑一遍 RoPE kernel 把旋转后的 `Q`、`K` 写回显存再做注意力；在线融合后 `Q`、`K` 只读一次原始显存，无中间张量落盘。
 - **本地实测**：在官方基准规模（`num_q_heads=16, num_kv_heads=4, seq_len=4096, head_dim=64`）下，清 L2 缓存成对测速的中位耗时从 baseline 的 `159.017 ms` 降到优化版的 `4.689 ms`（提速约 **`33.9x`**）；在全部功能用例与边界用例（含奇数 `head_dim/2`、单 token、全零输入与非对齐序列长度）上相对 FP64 CPU 参考实现的最大绝对误差为 `2.325e-06`（PTX 回退路径为 `5.624e-07`），NaN 哨兵校验均为 0。
+- **平台实测（LeetGPU T4）**：全部测试一次通过，耗时 **`4.91 ms`**（提交时第 **`92.9`** 百分位）。
 
 完整代码：
 - baseline：[`solutions/transformer/fused_rope_causal_attention_baseline.cu`](../../solutions/transformer/fused_rope_causal_attention_baseline.cu)
