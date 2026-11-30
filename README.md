@@ -11,7 +11,7 @@
 
 ## 索引
 
-[简单 · 13 题](#简单题导览)　·　[中等 · 60 题](#中等题导览)　·　[困难 · 14 题](#困难题导览)
+[简单 · 13 题](#简单题导览)　·　[中等 · 61 题](#中等题导览)　·　[困难 · 14 题](#困难题导览)
 
 <a name="简单题"></a>
 
@@ -69,7 +69,7 @@
 | [Layer Normalization](docs/challenges/layer-normalization.md) | [Muon Optimizer](docs/challenges/muon-optimizer.md) |
 | <a name="rms-normalization"></a>[RMS Normalization](docs/challenges/rms-normalization.md) | [Distillation KL Divergence](docs/challenges/distillation-kl-divergence.md) |
 | [Fused Residual Add And RMS Norm](docs/challenges/fused-residual-add-and-rms-norm.md) | [PPO Clipped Surrogate Loss](docs/challenges/ppo-clipped-surrogate-loss.md) |
-| <a name="softmax"></a>[Softmax](docs/challenges/softmax.md) |  |
+| <a name="softmax"></a>[Softmax](docs/challenges/softmax.md) | [Categorical Cross Entropy Loss](docs/challenges/categorical-cross-entropy-loss.md) |
 | [Fused LayerNorm Linear GELU](docs/challenges/fused-layernorm-linear-gelu.md) | |
 | [Group Normalization](docs/challenges/group-normalization.md) | |
 
