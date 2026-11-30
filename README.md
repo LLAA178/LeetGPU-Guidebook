@@ -11,7 +11,7 @@
 
 ## 索引
 
-[简单 · 19 题](#简单题导览)　·　[中等 · 92 题](#中等题导览)　·　[困难 · 32 题](#困难题导览)
+[简单 · 19 题](#简单题导览)　·　[中等 · 92 题](#中等题导览)　·　[困难 · 35 题](#困难题导览)
 
 <a name="简单题"></a>
 
@@ -131,3 +131,6 @@
 | [NVFP4 Matrix Multiplication](docs/challenges/nvfp4-matrix-multiplication.md) | |
 | [Softcapped Sliding Window Attention](docs/challenges/softcapped-sliding-window-attention.md) | |
 | [Speculative Tree Attention](docs/challenges/speculative-tree-attention.md) | |
+| [Block-Sparse KV Selection Attention](docs/challenges/block-sparse-kv-selection-attention.md) | |
+| [Paged Chunked Prefill Attention](docs/challenges/paged-chunked-prefill-attention.md) | |
+| [TurboQuant KV Cache Attention](docs/challenges/turboquant-kv-cache-attention.md) | |
