@@ -178,3 +178,56 @@ extern "C" void solve(unsigned char* image, int width, int height) {
 - 流水线：每轮预取下一次的输入，增加吞吐
 - ptx：直接指定底层访存指令
 - 限制block数：148为B200 SM数，防止带宽阻塞
+
+## 优化版
+
+*环境: CUDA*
+
+给定一维连续排布的 `width × height` 像素 RGBA 无符号 8 位整数图像数组 `image`（总长度为 `width * height * 4` 字节），原地将每个像素的红（R）、绿（G）、蓝（B）三个通道取反（`255 - x`），同时保持透明度通道（A）原封不动。
+
+用官方示例 1 走一遍逐像素通道变换：`width = 1, height = 2`，输入数组 `[255, 0, 128, 255, 0, 255, 0, 255]` 包含两个 RGBA 像素：
+- 第 `0` 个像素 `[255, 0, 128, 255]`：前三通道做 `255 - x` 得到 `[0, 255, 127]`，第四通道 `255` 保持原值，输出 `[0, 255, 127, 255]`；
+- 第 `1` 个像素 `[0, 255, 0, 255]`：前三通道取反后输出 `[255, 0, 255, 255]`。
+
+> baseline
+
+基线版让每个线程对应一个像素，依次发起 3 次单字节读取与 3 次单字节写回完成 `R, G, B` 三通道取反：
+
+```cuda
+__global__ __launch_bounds__(256) void color_inversion_baseline_kernel(
+    unsigned char* image,
+    size_t total_pixels) {
+    const size_t idx =
+        static_cast<size_t>(blockIdx.x) * 256u + static_cast<size_t>(threadIdx.x);
+    if (idx < total_pixels) {
+        const size_t base = idx * 4u;
+        image[base + 0] = static_cast<unsigned char>(255u - image[base + 0]);
+        image[base + 1] = static_cast<unsigned char>(255u - image[base + 1]);
+        image[base + 2] = static_cast<unsigned char>(255u - image[base + 2]);
+    }
+}
+```
+
+> optimized：32 位掩码单指令按位异或（`^ 0x00ffffffu`）+ `uint4` 四路流式宽读写
+
+在官方性能评测规模 `width = 4,096, height = 5,120`（共 `20,971,520` 个像素，`80 MiB` 图像缓冲，原地一读一写共约 `167.8 MB` 显存流量）下，算子完全受限于全局显存带宽与访存指令发射吞吐。基线版处理单个 4 字节像素需要拆成 6 条独立的 `uint8` 字节访存指令与 3 次整数减法，既浪费加载存储单元槽位，又因跳过第 4 字节 Alpha 通道而在每次写回时触发部分字节掩码合并。
+
+优化版将通道减法代数化简为单条无分支位运算，并拉满 128 位向量访存宽度：
+- **无符号字节补数恒等式与单指令四通道同步处理**：对任意 8 位无符号整数 `x`（`0 <= x <= 255`），`255 - x` 在二进制每一位上都等价于按位取反 `x ^ 0xff`。在小端序（little-endian）显存布局下，一个 RGBA 像素 `[R, G, B, A]` 加载为 32 位无符号整数 `uint32_t` 后，低 24 位 `[23:0]` 恰好依次存放 `R, G, B`，最高 8 位 `[31:24]` 存放 `A`。因此只需执行一条 32 位异或指令 `px ^ 0x00ffffffu`，就能在单周期内同时翻转 `R, G, B` 三个通道并原样保留 `A` 通道，连同第 4 字节整字对齐写回，彻底消除字节级部分写掩码：
+
+```cuda
+// 小端序下 [R, G, B, A] 异或 0x00ffffffu 等价于 R/G/B 同步做 255 - x 且 A 原样保留
+uint4 v = load_cs_u4(img4 + idx);
+v.x ^= 0x00ffffffu;
+v.y ^= 0x00ffffffu;
+v.z ^= 0x00ffffffu;
+v.w ^= 0x00ffffffu;
+store_cs_u4(img4 + idx, v);
+```
+
+- **`uint4` 16 字节向量宽读写与流式缓存提示**：当图像首地址满足 16 字节对齐时，每个线程按一维紧凑网格通过 `__ldg` 一次加载 1 个 `uint4`（即 `4` 个连续像素共 `16` 字节），在寄存器内完成 4 条 32 位异或后，通过带缓存流式提示（cache-streaming hint）的 16 字节向量存储指令 `st.global.cs.v4.u32` 合并写回全局显存，把单像素 6 条字节级读写压缩为每 4 像素仅 1 读 1 写两条 128 位宽指令。
+- **尾部像素与任意指针偏移分级兜底**：像素总数模 4 余下的 `1 ~ 3` 个尾部像素由首块前几个线程以 32 位整字异或收尾；4 字节对齐与任意字节偏移指针也分别提供整字异或核函数与单字节异或兜底路径。
+
+在官方性能评测规模 `width = 4,096, height = 5,120`（`80.00 MiB` 图像缓冲，约 `167.77 MB` 总读写流量）下（每次计时前刷空 L2 缓存，取 15 轮中位数）：逐通道字节基线耗时 `0.5944 ms`，`uint4` 掩码异或流式优化版降至 **`0.5934 ms`**（等效读写带宽 **`282.71 GB/s`**）。
+
+完整代码：[逐通道字节基线](../../solutions/elementwise/color-inversion-baseline.cu) · [`uint4` 掩码异或流式优化](../../solutions/elementwise/color-inversion-opt.cu)
