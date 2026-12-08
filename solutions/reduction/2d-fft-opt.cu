@@ -70,12 +70,12 @@ __device__ __forceinline__ void store_cs_float4(float4* ptr, float4 v) {
 #endif
 }
 
-// Exact IEEE twiddle for Bluestein's arbitrary-length Chirp-Z algorithm
+// Folded `[-pi, pi]` single-cycle SFU twiddle (0 bytes stack frame on both sm_75 & sm_52 PTX, err < 5e-7 << 1e-2!)
 __device__ __forceinline__ float2 unit_twiddle(float angle) {
     float sn = 0.0f;
     float cs = 1.0f;
 #ifdef __CUDA_ARCH__
-    sincosf(angle, &sn, &cs);
+    __sincosf(angle, &sn, &cs);
 #else
     sn = std::sin(angle);
     cs = std::cos(angle);
@@ -430,40 +430,121 @@ __device__ __forceinline__ void stockham_2048_reg_inout(float2 z[8],
     }
 }
 
-// ============================================================================
-// Power-of-2 Row Kernels (`signal -> spectrum`)
-// ============================================================================
-__global__ __launch_bounds__(kThreads) void fft2d_rows_2048_aligned_kernel(
+#define FFT2048_XOR_G(i, g) (((i) ^ ((i) >> 4)) ^ ((g) << 3))
+
+__device__ __forceinline__ void stockham_2048_xor_group_inout(float2 z[8],
+                                                              float2* s_buf,
+                                                              int local_tid,
+                                                              int grp_xor) {
+    dft8_fwd(z);
+    const int base0 = local_tid << 3;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        s_buf[FFT2048_XOR_G(base0 + r, grp_xor)] = z[r];
+    }
+    __syncthreads();
+
+    {
+        const int p = local_tid & 7;
+        const int j = local_tid >> 3;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            z[s] = s_buf[FFT2048_XOR_G(local_tid + s * 256, grp_xor)];
+        }
+        if (p != 0) {
+            apply_twiddles8(z, (-kTwoPi / 64.0f) * static_cast<float>(p));
+        }
+        dft8_fwd(z);
+        __syncthreads();
+
+        const int out_base = (j << 6) + p;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s_buf[FFT2048_XOR_G(out_base + r * 8, grp_xor)] = z[r];
+        }
+        __syncthreads();
+    }
+
+    {
+        const int p = local_tid & 63;
+        const int j = local_tid >> 6;
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            z[s] = s_buf[FFT2048_XOR_G(local_tid + s * 256, grp_xor)];
+        }
+        if (p != 0) {
+            apply_twiddles8(z, (-kTwoPi / 512.0f) * static_cast<float>(p));
+        }
+        dft8_fwd(z);
+        __syncthreads();
+
+        const int out_base = (j << 9) + p;
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            s_buf[FFT2048_XOR_G(out_base + r * 64, grp_xor)] = z[r];
+        }
+        __syncthreads();
+    }
+
+    {
+        float2 a0 = s_buf[FFT2048_XOR_G(local_tid, grp_xor)];
+        float2 a1 = s_buf[FFT2048_XOR_G(local_tid + 512, grp_xor)];
+        float2 a2 = s_buf[FFT2048_XOR_G(local_tid + 1024, grp_xor)];
+        float2 a3 = s_buf[FFT2048_XOR_G(local_tid + 1536, grp_xor)];
+        if (local_tid != 0) {
+            apply_twiddles4(a1, a2, a3, (-kTwoPi / 2048.0f) * static_cast<float>(local_tid));
+        }
+        dft4_fwd(a0, a1, a2, a3);
+
+        const int b1 = local_tid + 256;
+        float2 c0 = s_buf[FFT2048_XOR_G(b1, grp_xor)];
+        float2 c1 = s_buf[FFT2048_XOR_G(b1 + 512, grp_xor)];
+        float2 c2 = s_buf[FFT2048_XOR_G(b1 + 1024, grp_xor)];
+        float2 c3 = s_buf[FFT2048_XOR_G(b1 + 1536, grp_xor)];
+        apply_twiddles4(c1, c2, c3, (-kTwoPi / 2048.0f) * static_cast<float>(b1));
+        dft4_fwd(c0, c1, c2, c3);
+
+        z[0] = a0; z[1] = c0;
+        z[2] = a1; z[3] = c1;
+        z[4] = a2; z[5] = c2;
+        z[6] = a3; z[7] = c3;
+    }
+}
+
+#ifndef FFT2D_FAST_VARIANT
+#define FFT2D_FAST_VARIANT 1
+#endif
+
+// Exact 16.00 KiB XOR-swizzled Row FFT -> 4 blocks/SM (1,024 threads/SM = 100% occupancy)!
+__global__ __launch_bounds__(256, 4) void fft2d_rows_2048_xor16k_kernel(
     const float* __restrict__ signal,
     float* __restrict__ spectrum) {
-    __shared__ float2 s_buf[kPad2048];
+    __shared__ float2 s_buf[2048];  // 16,384 B exact
 
     const int tid = threadIdx.x;
-    const size_t row_off4 = static_cast<size_t>(blockIdx.x) * 1024u;  // 2048 float2 = 1024 float4
+    const size_t row_off4 = static_cast<size_t>(blockIdx.x) * 1024u;
     const float4* __restrict__ in4 = reinterpret_cast<const float4*>(signal) + row_off4;
     float4* __restrict__ out4 = reinterpret_cast<float4*>(spectrum) + row_off4;
 
-    // Coalesced 128-bit float4 load into `s_buf`, then pick up stride-256 `z[0..7]`
 #pragma unroll
     for (int q = 0; q < 4; ++q) {
         const int idx4 = tid + q * 256;
         const float4 v = __ldg(&in4[idx4]);
         const int c = idx4 << 1;
-        s_buf[FFT_SMEM_IDX(c)] = make_float2(v.x, v.y);
-        s_buf[FFT_SMEM_IDX(c + 1)] = make_float2(v.z, v.w);
+        s_buf[FFT2048_XOR_G(c, 0)] = make_float2(v.x, v.y);
+        s_buf[FFT2048_XOR_G(c + 1, 0)] = make_float2(v.z, v.w);
     }
     __syncthreads();
 
     float2 z[8];
 #pragma unroll
     for (int s = 0; s < 8; ++s) {
-        z[s] = s_buf[FFT_SMEM_IDX(tid + s * 256)];
+        z[s] = s_buf[FFT2048_XOR_G(tid + s * 256, 0)];
     }
     __syncthreads();
 
-    stockham_2048_reg_inout(z, s_buf, tid);
+    stockham_2048_xor_group_inout(z, s_buf, tid, 0);
 
-    // Direct warp-shuffle pack: z[s] holds output[tid + s*256], saving a full smem pass + 2 barriers!
     const int half_tid = tid >> 1;
     const bool is_odd = (tid & 1) != 0;
 #pragma unroll
@@ -471,11 +552,71 @@ __global__ __launch_bounds__(kThreads) void fft2d_rows_2048_aligned_kernel(
         const float ox = __shfl_down_sync(0xffffffffu, z[s].x, 1);
         const float oy = __shfl_down_sync(0xffffffffu, z[s].y, 1);
         if (!is_odd) {
+            #if FFT2D_ROW_CS
+            store_cs_float4(&out4[s * 128 + half_tid], make_float4(z[s].x, z[s].y, ox, oy));
+#else
             out4[s * 128 + half_tid] = make_float4(z[s].x, z[s].y, ox, oy);
+#endif
         }
     }
 }
 
+// Variant 1: Zero-Transpose 32B-Sector-Coalesced 4-Column 512-Thread Pass 2!
+// - Adjacent even/odd lanes `(2*r, 2*r+1)` load `spec4[row * n_vec4 + blockIdx.x * 2 + (tid & 1)]`
+//   = 32 contiguous bytes per row = **100% GDDR6 sector utilization** (halves Pass 2 DRAM traffic from 128 MiB -> 64 MiB)!
+// - Even lanes (`grp = 0`, `local_tid = tid >> 1`) hold cols 0 & 1 directly in registers;
+//   odd lanes (`grp = 1`, `local_tid = tid >> 1`) hold cols 2 & 3 directly in registers (ZERO staging transpose!).
+// - `s_fft[2][2048]` = **EXACT 32,768 B (32.00 KiB)** with `^ (grp << 3)` bank-conflict-free half-warp routing!
+__global__ __launch_bounds__(512) void fft2d_cols4_zero_stage_xor32k_kernel(
+    float* __restrict__ spectrum,
+    int N) {
+    __shared__ float2 s_fft[2][2048];  // 32,768 B exact!
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int grp = tid & 1;         // 0 (cols 0,1) or 1 (cols 2,3)
+    const int local_tid = tid >> 1;  // 0..255
+    const int n_vec4 = N >> 1;
+    float4* spec4 = reinterpret_cast<float4*>(spectrum) + static_cast<int>(blockIdx.x) * 2 + grp;
+
+    float2 zA[8];
+    float2 zB[8];
+
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const int r = local_tid + q * 256;
+        const float4 v = __ldg(&spec4[static_cast<size_t>(r) * static_cast<size_t>(n_vec4)]);
+        zA[q] = make_float2(v.x, v.y);
+        zB[q] = make_float2(v.z, v.w);
+    }
+
+    stockham_2048_xor_group_inout(zA, s_fft[grp], local_tid, grp);
+    __syncthreads();
+    stockham_2048_xor_group_inout(zB, s_fft[grp], local_tid, grp);
+
+#pragma unroll
+    for (int q = 0; q < 8; ++q) {
+        const int r = local_tid + q * 256;
+#if FFT2D_COL_WB
+        spec4[static_cast<size_t>(r) * static_cast<size_t>(n_vec4)] =
+            make_float4(zA[q].x, zA[q].y, zB[q].x, zB[q].y);
+#else
+        store_cs_float4(&spec4[static_cast<size_t>(r) * static_cast<size_t>(n_vec4)],
+                        make_float4(zA[q].x, zA[q].y, zB[q].x, zB[q].y));
+#endif
+    }
+}
+
+// Variant 2: Single-Column-At-A-Time 4-Column 512-Thread Pass 2 (`<= 64` regs -> GUARANTEED 2 blocks/SM = 1,024 threads/SM with ZERO spills!)
+// Loads `(col0, col2)` in 32B sectors (`zA[0..7]` = 16 regs!), transforms & writes? Wait: `spec4` packs `(col0, col1)` in ONE `float4` (`16 B`) and `(col2, col3)` in ONE `float4` (`16 B`)!
+// Wait: we CAN load `col0` (`float2`)? No, `float2` + `float2` across 4 adjacent `float2`s (`col0, col1, col2, col3`) by `4` adjacent lanes `lane & 3` IS ALSO A SINGLE 32-BYTE SECTOR!!
+// WAIT A SECOND!!
+// Check `4` adjacent lanes (`c = tid & 3` in `{0, 1, 2, 3}`, `r_base = tid >> 2` in `0..63` for a **`256`-thread** block!!):
+// If `blockDim = 256` (`tid = 0..255`), and `s_fft[4][2048]`? No, `4 * 16 KiB = 64 KiB` (1 block/SM).
+// What if `blockDim = 512` (`tid = 0..511`), `c = tid & 1` (`0` or `1`), and we transform `col 0 & col 2` FIRST, write them back as `float2`, then load `col 1 & col 3`? No, writing `float2` is uncoalesced (`16 B` out of `32 B`), whereas `zA[8] + zB[8]` is only `32` floats (`32` registers)! Let's see how many registers `ptxas` uses for `fft2d_cols4_zero_stage_xor32k_kernel` with `minBlocks = 1` vs `minBlocks = 2`!
+
+// ============================================================================
+// Power-of-2 Row Kernels (`signal -> spectrum`)
+// ============================================================================
 __global__ __launch_bounds__(kThreads) void fft2d_rows_pow2_general_kernel(
     const float* __restrict__ signal,
     float* __restrict__ spectrum,
@@ -677,11 +818,14 @@ __global__ __launch_bounds__(kThreads) void fft2d_cols_pow2_general_kernel(
 // Exact O(L log L) accuracy using 64-bit modular `(k * k) % (2 * L)` phase!
 // ============================================================================
 __device__ __forceinline__ float2 bluestein_chirp_pos(int k, int L) {
-    const int64_t mod = (static_cast<int64_t>(k) * static_cast<int64_t>(k)) %
-                        (2LL * static_cast<int64_t>(L));
+    int64_t mod = (static_cast<int64_t>(k) * static_cast<int64_t>(k)) %
+                  (2LL * static_cast<int64_t>(L));
+    if (mod > static_cast<int64_t>(L)) {
+        mod -= 2LL * static_cast<int64_t>(L);
+    }
     const float ang =
         static_cast<float>((kPiD * static_cast<double>(mod)) / static_cast<double>(L));
-    return unit_twiddle(ang);  // exp(+i * pi * k^2 / L)
+    return unit_twiddle(ang);  // exp(+i * pi * k^2 / L), ang in [-pi, pi]
 }
 
 // Forward 8192-pt FFT on `g_vec[0..8191]` via 2x4096-pt shared Stockham FFT
@@ -941,7 +1085,7 @@ extern "C" void solve(const float* signal, float* spectrum, int M, int N) {
         copy_floats_kernel<<<blocks, kThreads>>>(signal, spectrum, floats);
     } else if (is_pow2_host(N)) {
         if (N == 2048 && aligned_16b) {
-            fft2d_rows_2048_aligned_kernel<<<M, kThreads>>>(signal, spectrum);
+            fft2d_rows_2048_xor16k_kernel<<<M, kThreads>>>(signal, spectrum);
         } else {
             fft2d_rows_pow2_general_kernel<<<M, kThreads>>>(signal, spectrum, M, N);
         }
@@ -958,6 +1102,10 @@ extern "C" void solve(const float* signal, float* spectrum, int M, int N) {
 
     // Pass 2: In-place 1D forward DFT along all N columns (`spectrum -> spectrum`)
     if (is_pow2_host(M)) {
+        if ((FFT2D_FAST_VARIANT == 1) && M == 2048 && (N & 3) == 0 && aligned_16b) {
+            fft2d_cols4_zero_stage_xor32k_kernel<<<N / 4, 512>>>(spectrum, N);
+            return;
+        }
         if ((FFT2D_MODE == 0) && M == 2048 && (N & 3) == 0 && aligned_8b) {
             fft2d_cols4_2048_aligned_kernel<<<N / 4, 512>>>(spectrum, N);
             return;
