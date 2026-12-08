@@ -4,25 +4,21 @@
 
 namespace {
 
-#ifndef SA_FORCE_DIRECT
-#define SA_FORCE_DIRECT 0
-#endif
-
 constexpr int kWarp = 32;
 constexpr unsigned kFullMask = 0xffffffffu;
 constexpr int kThreads = 256;
 constexpr int kWarpsPerBlock = kThreads / kWarp;
-constexpr int kSmemOutLimit = 8192;     // 32 KiB shared memory output table
-constexpr int kMaxBuckets = 64;
-constexpr int kMaxBucketedN = 2000000;  // Constraint max N = 2,000,000 (8 MB static .bss)
+constexpr int kSmemOutLimit = 8192;      // 32 KiB shared memory output table
+constexpr int kMaxSlices = 1024;         // Up to 1,024 L2/smem destination slices (65,536 rows @ 64 rows/slice!)
+constexpr int kMaxBucketedN = 2000000;   // Constraint max N = 2,000,000 (8.00 MB static .bss)
 
-// Compact 8.00 MB static .bss (1-arg `__launch_bounds__` everywhere!)
+// Compact 8.01 MB static .bss (zero cudaMalloc, 1-arg `__launch_bounds__` everywhere!)
 __device__ uint32_t g_perm[kMaxBucketedN];
-__device__ int g_bucket_cnt[kMaxBuckets];
-__device__ int g_bucket_off[kMaxBuckets];
-__device__ int g_bucket_end[kMaxBuckets];
+__device__ int g_bucket_cnt[kMaxSlices];
+__device__ int g_bucket_start[kMaxSlices];
+__device__ int g_bucket_off[kMaxSlices];
+__device__ int g_bucket_end[kMaxSlices];
 __device__ unsigned int g_hist_retired = 0u;
-__device__ unsigned int g_warp_ticket = 0u;
 
 __device__ __forceinline__ int warp_inclusive_scan_int(int val, int lane) {
     #pragma unroll
@@ -35,30 +31,29 @@ __device__ __forceinline__ int warp_inclusive_scan_int(int val, int lane) {
     return val;
 }
 
+__device__ __forceinline__ void store_cs_float4(float4* ptr, float4 v) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    asm volatile("st.global.cs.v4.f32 [%0], {%1, %2, %3, %4};"
+                 :
+                 : "l"(ptr), "f"(v.x), "f"(v.y), "f"(v.z), "f"(v.w)
+                 : "memory");
+#else
+    *ptr = v;
+#endif
+}
+
 // ============================================================================
-// Fast 4x-float4 Zero Kernel + Fused Bucket-State Reset (saves 1 launch!)
+// Fast 4x-float4 Zero Kernel (ONLY used when NOT running smem-slice direct write!)
 // ============================================================================
 __global__ __launch_bounds__(kThreads) void zero_output_vec4_kernel(
     float4* __restrict__ out4,
     size_t n_vec4,
     float* __restrict__ out_tail,
     size_t tail_start,
-    size_t total_elems,
-    int reset_num_buckets) {
+    size_t total_elems) {
     const size_t gid = static_cast<size_t>(blockIdx.x) * kThreads + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * kThreads;
     const float4 z = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-
-    if (blockIdx.x == 0u && reset_num_buckets > 0) {
-        const int tid = static_cast<int>(threadIdx.x);
-        if (tid < reset_num_buckets) {
-            g_bucket_cnt[tid] = 0;
-        }
-        if (tid == 0) {
-            g_hist_retired = 0u;
-            g_warp_ticket = 0u;
-        }
-    }
 
     size_t i = gid;
     const size_t unroll4_end = (n_vec4 >= 3 * stride) ? (n_vec4 - 3 * stride) : 0;
@@ -81,23 +76,21 @@ __global__ __launch_bounds__(kThreads) void zero_output_vec4_kernel(
 
 __global__ __launch_bounds__(kThreads) void zero_output_scalar_kernel(
     float* __restrict__ out,
-    size_t total_elems,
-    int reset_num_buckets) {
-    if (blockIdx.x == 0u && reset_num_buckets > 0) {
-        const int tid = static_cast<int>(threadIdx.x);
-        if (tid < reset_num_buckets) {
-            g_bucket_cnt[tid] = 0;
-        }
-        if (tid == 0) {
-            g_hist_retired = 0u;
-            g_warp_ticket = 0u;
-        }
-    }
-
+    size_t total_elems) {
     const size_t gid = static_cast<size_t>(blockIdx.x) * kThreads + threadIdx.x;
     const size_t stride = static_cast<size_t>(gridDim.x) * kThreads;
     for (size_t i = gid; i < total_elems; i += stride) {
         out[i] = 0.0f;
+    }
+}
+
+__global__ __launch_bounds__(kThreads) void reset_bucket_state_kernel(int num_buckets) {
+    const int tid = static_cast<int>(blockIdx.x) * kThreads + static_cast<int>(threadIdx.x);
+    if (tid < num_buckets) {
+        g_bucket_cnt[tid] = 0;
+    }
+    if (tid == 0) {
+        g_hist_retired = 0u;
     }
 }
 
@@ -192,45 +185,74 @@ __global__ __launch_bounds__(kThreads) void scatter_add_smem_privatized_kernel(
 }
 
 // ============================================================================
-// Path 2: Fused L2-Sliced Destination Bucketing + 32-Bit Packed `(dst, src)`
-//         + 4-Row Unrolled Parallel MLP Scatter!
-// - Fuses `bucket_prefix_sum` into the last retiring block of `bucket_histogram`
-//   (total pipeline drops from 6 kernel launches down to 4!).
-// - Packs `(dst_local << 21) | src_row` into 32-bit `g_perm[i]` whenever
-//   `rows_per_bucket <= 2048` (covers `M = 50,000` with 25 1.0-MiB L2 slices!),
-//   COMPLETELY ELIMINATING the 32 MB cache-missed random `index[src_row]` gather!
-// - Unrolls 4 source rows in parallel per warp step (`64 B` in flight/thread)!
+// Path 2 (Zero-Global-Atomic Shared-Memory Slice Gather & Direct `float4` Write!):
+// - Partitions `M` destination rows into `num_buckets <= 1,024` disjoint slices
+//   (e.g. `rows_per_bucket = 64` for `D = 128, M = 50,000` -> `782` slices of `32 KiB`!).
+// - Kernel A (`bucket_histogram_fused_prefix_kernel`): builds `g_bucket_cnt[0..B-1]`
+//   in `4 KiB` shared memory and computes `g_bucket_start / g_bucket_off / g_bucket_end`
+//   in the last retiring block (`8` warps parallel prefix sum over up to `1,024` buckets!).
+// - Kernel B (`bucket_scatter_perm_kernel`): scatters packed `(dst_local << 21) | src_row`
+//   into `g_perm[0..valid_n-1]` (single sequential write, 0 reads of `src`!).
+// - Kernel C (`scatter_add_smem_slice_d128_vec4_kernel` / `scatter_add_smem_slice_general_kernel`):
+//   1 CTA owns 1 disjoint destination slice `b = blockIdx.x`!
+//   * Zeroes `s_out` in shared memory (ELIMINATING global `zero_output_fast` launch & `25.6 MB` DRAM write!).
+//   * Gathers `src` rows belonging to slice `b` with 4-row unrolled `float4` MLP loads,
+//     accumulates into bank-conflict-free shared memory `s_plane[4][64][32]` (`lane` -> bank `lane`!),
+//     and writes the finished slice to `output` ONCE with coalesced `st.global.cs.v4.f32`
+//     (**ZERO global `atomicAdd`s across the entire `512 MB` gather!**)!
 // ============================================================================
 __global__ __launch_bounds__(kThreads) void bucket_histogram_fused_prefix_kernel(
     const int* __restrict__ index,
     int N,
     int M,
     int rows_per_bucket,
-    int num_buckets) {
-    __shared__ int s_cnt[kMaxBuckets];
+    int num_buckets,
+    int shift_bits) {
+    __shared__ int s_cnt[kMaxSlices];
+    __shared__ int s_warp_sum[32];
     __shared__ bool s_is_last;
 
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < num_buckets) {
-        s_cnt[tid] = 0;
+    for (int b = tid; b < num_buckets; b += kThreads) {
+        s_cnt[b] = 0;
     }
     __syncthreads();
 
     const int stride = static_cast<int>(gridDim.x) * kThreads;
-    for (int i = static_cast<int>(blockIdx.x) * kThreads + tid; i < N; i += stride) {
-        const int dst = __ldg(&index[i]);
-        if (dst >= 0 && dst < M) {
-            int b = dst / rows_per_bucket;
-            if (b >= num_buckets) b = num_buckets - 1;
-            atomicAdd(&s_cnt[b], 1);
+    if (shift_bits > 0) {
+        const int4* idx4 = reinterpret_cast<const int4*>(index);
+        const int n4 = ((reinterpret_cast<uintptr_t>(index) & 15u) == 0u) ? (N >> 2) : 0;
+        for (int i4 = static_cast<int>(blockIdx.x) * kThreads + tid; i4 < n4; i4 += stride) {
+            const int4 v = __ldg(&idx4[i4]);
+            if (static_cast<unsigned>(v.x) < static_cast<unsigned>(M)) atomicAdd(&s_cnt[v.x >> shift_bits], 1);
+            if (static_cast<unsigned>(v.y) < static_cast<unsigned>(M)) atomicAdd(&s_cnt[v.y >> shift_bits], 1);
+            if (static_cast<unsigned>(v.z) < static_cast<unsigned>(M)) atomicAdd(&s_cnt[v.z >> shift_bits], 1);
+            if (static_cast<unsigned>(v.w) < static_cast<unsigned>(M)) atomicAdd(&s_cnt[v.w >> shift_bits], 1);
+        }
+        if (blockIdx.x == 0u) {
+            for (int i = (n4 << 2) + tid; i < N; i += kThreads) {
+                const int dst = __ldg(&index[i]);
+                if (dst >= 0 && dst < M) {
+                    atomicAdd(&s_cnt[dst >> shift_bits], 1);
+                }
+            }
+        }
+    } else {
+        for (int i = static_cast<int>(blockIdx.x) * kThreads + tid; i < N; i += stride) {
+            const int dst = __ldg(&index[i]);
+            if (dst >= 0 && dst < M) {
+                int b = dst / rows_per_bucket;
+                if (b >= num_buckets) b = num_buckets - 1;
+                atomicAdd(&s_cnt[b], 1);
+            }
         }
     }
     __syncthreads();
 
-    if (tid < num_buckets) {
-        const int c = s_cnt[tid];
+    for (int b = tid; b < num_buckets; b += kThreads) {
+        const int c = s_cnt[b];
         if (c > 0) {
-            atomicAdd(&g_bucket_cnt[tid], c);
+            atomicAdd(&g_bucket_cnt[b], c);
         }
     }
     __syncthreads();
@@ -244,33 +266,39 @@ __global__ __launch_bounds__(kThreads) void bucket_histogram_fused_prefix_kernel
 
     if (s_is_last) {
         __threadfence();
-        if (tid < kWarp) {
-            const int lane = tid;
-            const int c0 = (lane < num_buckets)
-                               ? static_cast<const volatile int*>(g_bucket_cnt)[lane]
-                               : 0;
-            const int inc0 = warp_inclusive_scan_int(c0, lane);
-            if (lane < num_buckets) {
-                g_bucket_off[lane] = inc0 - c0;
-                g_bucket_end[lane] = inc0;
+        // Parallel prefix sum across up to 1,024 buckets using 256 threads (4 chunks of 256 or 32 chunks of 32)
+        const int lane = tid & 31;
+        const int warp = tid >> 5;  // 0..7
+        int running = 0;
+        for (int base = 0; base < num_buckets; base += kThreads) {
+            const int b = base + tid;
+            const int c = (b < num_buckets)
+                              ? static_cast<const volatile int*>(g_bucket_cnt)[b]
+                              : 0;
+            const int inc = warp_inclusive_scan_int(c, lane);
+            if (lane == 31) {
+                s_warp_sum[warp] = inc;
             }
-            const int sum0 = __shfl_sync(kFullMask, inc0, 31);
-            int total = sum0;
-            if (num_buckets > 32) {
-                const int b1 = 32 + lane;
-                const int c1 = (b1 < num_buckets)
-                                   ? static_cast<const volatile int*>(g_bucket_cnt)[b1]
-                                   : 0;
-                const int inc1 = warp_inclusive_scan_int(c1, lane);
-                if (b1 < num_buckets) {
-                    g_bucket_off[b1] = sum0 + inc1 - c1;
-                    g_bucket_end[b1] = sum0 + inc1;
+            __syncthreads();
+            if (warp == 0) {
+                const int ws = (lane < kWarpsPerBlock) ? s_warp_sum[lane] : 0;
+                const int winc = warp_inclusive_scan_int(ws, lane);
+                if (lane < kWarpsPerBlock) {
+                    s_warp_sum[lane] = winc - ws;
+                    if (lane == kWarpsPerBlock - 1) {
+                        s_warp_sum[kWarpsPerBlock] = winc;
+                    }
                 }
-                total = sum0 + __shfl_sync(kFullMask, inc1, 31);
             }
-            if (lane == 0) {
-                g_bucket_cnt[0] = total;
+            __syncthreads();
+            const int off = running + s_warp_sum[warp] + (inc - c);
+            if (b < num_buckets) {
+                g_bucket_start[b] = off;
+                g_bucket_off[b] = off;
+                g_bucket_end[b] = off + c;
             }
+            running += s_warp_sum[kWarpsPerBlock];
+            __syncthreads();
         }
     }
 }
@@ -281,13 +309,14 @@ __global__ __launch_bounds__(kThreads) void bucket_scatter_perm_kernel(
     int M,
     int rows_per_bucket,
     int num_buckets,
+    int shift_bits,
     bool pack_dst) {
-    __shared__ int s_cnt[kMaxBuckets];
-    __shared__ int s_base[kMaxBuckets];
+    __shared__ int s_cnt[kMaxSlices];
+    __shared__ int s_base[kMaxSlices];
 
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < num_buckets) {
-        s_cnt[tid] = 0;
+    for (int b = tid; b < num_buckets; b += kThreads) {
+        s_cnt[b] = 0;
     }
     __syncthreads();
 
@@ -296,8 +325,10 @@ __global__ __launch_bounds__(kThreads) void bucket_scatter_perm_kernel(
     if (end > N) end = N;
 
     uint32_t local_payload[4];
-    int local_b[4];
+    int16_t local_b[4];
     int local_pos[4];
+
+    const int mask_local = (shift_bits > 0) ? ((1 << shift_bits) - 1) : 0;
 
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
@@ -308,231 +339,260 @@ __global__ __launch_bounds__(kThreads) void bucket_scatter_perm_kernel(
         if (i < end) {
             const int dst = __ldg(&index[i]);
             if (dst >= 0 && dst < M) {
-                b = dst / rows_per_bucket;
-                if (b >= num_buckets) b = num_buckets - 1;
+                int dst_local = 0;
+                if (shift_bits > 0) {
+                    b = dst >> shift_bits;
+                    dst_local = dst & mask_local;
+                } else {
+                    b = dst / rows_per_bucket;
+                    if (b >= num_buckets) b = num_buckets - 1;
+                    dst_local = dst - b * rows_per_bucket;
+                }
                 pos = atomicAdd(&s_cnt[b], 1);
                 if (pack_dst) {
-                    const uint32_t dst_local = static_cast<uint32_t>(dst - b * rows_per_bucket);
-                    payload = (dst_local << 21) | static_cast<uint32_t>(i);
+                    payload = (static_cast<uint32_t>(dst_local) << 21) | static_cast<uint32_t>(i);
                 } else {
                     payload = static_cast<uint32_t>(i);
                 }
             }
         }
         local_payload[k] = payload;
-        local_b[k] = b;
+        local_b[k] = static_cast<int16_t>(b);
         local_pos[k] = pos;
     }
     __syncthreads();
 
-    if (tid < num_buckets) {
-        const int cnt = s_cnt[tid];
-        s_base[tid] = (cnt > 0) ? atomicAdd(&g_bucket_off[tid], cnt) : 0;
+    for (int b = tid; b < num_buckets; b += kThreads) {
+        const int cnt = s_cnt[b];
+        s_base[b] = (cnt > 0) ? atomicAdd(&g_bucket_off[b], cnt) : 0;
     }
     __syncthreads();
 
     #pragma unroll
     for (int k = 0; k < 4; ++k) {
-        const int b = local_b[k];
+        const int b = static_cast<int>(local_b[k]);
         if (b >= 0) {
             g_perm[s_base[b] + local_pos[k]] = local_payload[k];
         }
     }
 }
 
-__device__ __forceinline__ int find_bucket_smem(const int* s_end, int num_buckets, int ticket) {
-    int lo = 0;
-    int hi = num_buckets - 1;
-    #pragma unroll
-    for (int s = 0; s < 6; ++s) {
-        const int mid = (lo + hi) >> 1;
-        if (ticket >= s_end[mid]) {
-            lo = mid + 1;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo;
-}
-
-// 4-Row Unrolled Parallel MLP D==128 (`512 B` row) Bucketed Scatter Kernel!
-__global__ __launch_bounds__(kThreads) void scatter_add_perm_d128_vec4_kernel(
+// ============================================================================
+// Dedicated Zero-Bank-Conflict Shared-Memory Slice Kernel for `D == 128` (`rows_per_slice == 64`):
+// - `s_plane[4][64][32]` = `32.00 KiB` shared memory -> **2 blocks/SM = 80 active blocks**!
+// - Within each warp, `lane` (`0..31`) ONLY touches `s_plane[0..3][dr][lane]` (bank `lane`),
+//   giving **1-way conflict-free shared-memory atomicAdd** across all 32 lanes!
+// - Zeroes `s_plane` on-chip and writes `[64, 128]` output directly via `st.global.cs.v4.f32`
+//   (eliminates BOTH `zero_output_fast` and ALL global `atomicAdd`s!).
+// ============================================================================
+__global__ __launch_bounds__(kThreads, 2) void scatter_add_smem_slice_d128_vec4_kernel(
     const float4* __restrict__ src4,
     const int* __restrict__ index,
-    float* __restrict__ output,
-    int rows_per_bucket,
-    int num_buckets,
+    float4* __restrict__ out4,
+    int M,
     bool pack_dst) {
-    __shared__ int s_end[kMaxBuckets];
+    __shared__ float s_plane[4][64][32];  // 32,768 bytes exact!
 
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < num_buckets) {
-        s_end[tid] = g_bucket_end[tid];
+    const int warp = tid >> 5;   // 0..7
+    const int lane = tid & 31;   // 0..31
+    const int slice_id = static_cast<int>(blockIdx.x);
+    const int row_base = slice_id * 64;
+    if (row_base >= M) {
+        return;
+    }
+
+    float* s_flat = &s_plane[0][0][0];
+    #pragma unroll
+    for (int u = 0; u < 32; ++u) {
+        s_flat[tid + u * 256] = 0.0f;
     }
     __syncthreads();
 
-    const int valid_n = g_bucket_cnt[0];
-    const int lane = tid & 31;
+    const int p_start = g_bucket_start[slice_id];
+    const int p_end = g_bucket_end[slice_id];
 
-    while (true) {
-        int base_ticket = 0;
+    // 4-row unrolled per-warp gather (`stride = 8 * 4 = 32` tickets per outer step -> 64B in flight/thread!)
+    const int rem_base = p_start + ((p_end - p_start) & ~31);
+    for (int t = p_start + warp * 4; t < rem_base; t += 32) {
+        int sr_l = 0;
+        int dr_l = 0;
+        if (lane < 4) {
+            const uint32_t p = g_perm[t + lane];
+            if (pack_dst) {
+                sr_l = static_cast<int>(p & 0x1fffffu);
+                dr_l = static_cast<int>(p >> 21);
+            } else {
+                sr_l = static_cast<int>(p);
+                dr_l = __ldg(&index[sr_l]) - row_base;
+            }
+        }
+        const int sr0 = __shfl_sync(kFullMask, sr_l, 0);
+        const int dr0 = __shfl_sync(kFullMask, dr_l, 0);
+        const int sr1 = __shfl_sync(kFullMask, sr_l, 1);
+        const int dr1 = __shfl_sync(kFullMask, dr_l, 1);
+        const int sr2 = __shfl_sync(kFullMask, sr_l, 2);
+        const int dr2 = __shfl_sync(kFullMask, dr_l, 2);
+        const int sr3 = __shfl_sync(kFullMask, sr_l, 3);
+        const int dr3 = __shfl_sync(kFullMask, dr_l, 3);
+
+        const float4 v0 = __ldg(&src4[(static_cast<size_t>(sr0) << 5) + lane]);
+        const float4 v1 = __ldg(&src4[(static_cast<size_t>(sr1) << 5) + lane]);
+        const float4 v2 = __ldg(&src4[(static_cast<size_t>(sr2) << 5) + lane]);
+        const float4 v3 = __ldg(&src4[(static_cast<size_t>(sr3) << 5) + lane]);
+
+        atomicAdd(&s_plane[0][dr0][lane], v0.x);
+        atomicAdd(&s_plane[1][dr0][lane], v0.y);
+        atomicAdd(&s_plane[2][dr0][lane], v0.z);
+        atomicAdd(&s_plane[3][dr0][lane], v0.w);
+
+        atomicAdd(&s_plane[0][dr1][lane], v1.x);
+        atomicAdd(&s_plane[1][dr1][lane], v1.y);
+        atomicAdd(&s_plane[2][dr1][lane], v1.z);
+        atomicAdd(&s_plane[3][dr1][lane], v1.w);
+
+        atomicAdd(&s_plane[0][dr2][lane], v2.x);
+        atomicAdd(&s_plane[1][dr2][lane], v2.y);
+        atomicAdd(&s_plane[2][dr2][lane], v2.z);
+        atomicAdd(&s_plane[3][dr2][lane], v2.w);
+
+        atomicAdd(&s_plane[0][dr3][lane], v3.x);
+        atomicAdd(&s_plane[1][dr3][lane], v3.y);
+        atomicAdd(&s_plane[2][dr3][lane], v3.z);
+        atomicAdd(&s_plane[3][dr3][lane], v3.w);
+    }
+
+    // Remainder tickets `< 32` at tail of slice (`rem_base .. p_end - 1`)
+    for (int r_tk = rem_base + warp; r_tk < p_end; r_tk += kWarpsPerBlock) {
+        int sr = 0, dr = 0;
         if (lane == 0) {
-            base_ticket = static_cast<int>(atomicAdd(&g_warp_ticket, 32u));
-        }
-        base_ticket = __shfl_sync(kFullMask, base_ticket, 0);
-        if (base_ticket >= valid_n) {
-            break;
-        }
-
-        const int end_ticket = ((base_ticket + 32) < valid_n) ? (base_ticket + 32) : valid_n;
-        int t = base_ticket;
-
-        // Fast 4-row unrolled MLP loop (`64 B` of `src4` in flight per thread!)
-        for (; t + 3 < end_ticket; t += 4) {
-            int s_row_lane = 0;
-            int d_row_lane = 0;
-            if (lane < 4) {
-                const int tk = t + lane;
-                const uint32_t p = g_perm[tk];
-                if (pack_dst) {
-                    const int b = find_bucket_smem(s_end, num_buckets, tk);
-                    s_row_lane = static_cast<int>(p & 0x1fffffu);
-                    d_row_lane = b * rows_per_bucket + static_cast<int>(p >> 21);
-                } else {
-                    s_row_lane = static_cast<int>(p);
-                    d_row_lane = __ldg(&index[s_row_lane]);
-                }
+            const uint32_t p = g_perm[r_tk];
+            if (pack_dst) {
+                sr = static_cast<int>(p & 0x1fffffu);
+                dr = static_cast<int>(p >> 21);
+            } else {
+                sr = static_cast<int>(p);
+                dr = __ldg(&index[sr]) - row_base;
             }
-
-            const int sr0 = __shfl_sync(kFullMask, s_row_lane, 0);
-            const int dr0 = __shfl_sync(kFullMask, d_row_lane, 0);
-            const int sr1 = __shfl_sync(kFullMask, s_row_lane, 1);
-            const int dr1 = __shfl_sync(kFullMask, d_row_lane, 1);
-            const int sr2 = __shfl_sync(kFullMask, s_row_lane, 2);
-            const int dr2 = __shfl_sync(kFullMask, d_row_lane, 2);
-            const int sr3 = __shfl_sync(kFullMask, s_row_lane, 3);
-            const int dr3 = __shfl_sync(kFullMask, d_row_lane, 3);
-
-            // Issue all 4 512B coalesced row loads UPFRONT to saturate GDDR6 read queue!
-            const float4 v0 = __ldg(&src4[(static_cast<size_t>(sr0) << 5) + lane]);
-            const float4 v1 = __ldg(&src4[(static_cast<size_t>(sr1) << 5) + lane]);
-            const float4 v2 = __ldg(&src4[(static_cast<size_t>(sr2) << 5) + lane]);
-            const float4 v3 = __ldg(&src4[(static_cast<size_t>(sr3) << 5) + lane]);
-
-            float* p0 = output + (static_cast<size_t>(dr0) << 7) + (lane << 2);
-            atomicAdd(&p0[0], v0.x); atomicAdd(&p0[1], v0.y);
-            atomicAdd(&p0[2], v0.z); atomicAdd(&p0[3], v0.w);
-
-            float* p1 = output + (static_cast<size_t>(dr1) << 7) + (lane << 2);
-            atomicAdd(&p1[0], v1.x); atomicAdd(&p1[1], v1.y);
-            atomicAdd(&p1[2], v1.z); atomicAdd(&p1[3], v1.w);
-
-            float* p2 = output + (static_cast<size_t>(dr2) << 7) + (lane << 2);
-            atomicAdd(&p2[0], v2.x); atomicAdd(&p2[1], v2.y);
-            atomicAdd(&p2[2], v2.z); atomicAdd(&p2[3], v2.w);
-
-            float* p3 = output + (static_cast<size_t>(dr3) << 7) + (lane << 2);
-            atomicAdd(&p3[0], v3.x); atomicAdd(&p3[1], v3.y);
-            atomicAdd(&p3[2], v3.z); atomicAdd(&p3[3], v3.w);
         }
+        sr = __shfl_sync(kFullMask, sr, 0);
+        dr = __shfl_sync(kFullMask, dr, 0);
+        const float4 v = __ldg(&src4[(static_cast<size_t>(sr) << 5) + lane]);
+        atomicAdd(&s_plane[0][dr][lane], v.x);
+        atomicAdd(&s_plane[1][dr][lane], v.y);
+        atomicAdd(&s_plane[2][dr][lane], v.z);
+        atomicAdd(&s_plane[3][dr][lane], v.w);
+    }
+    __syncthreads();
 
-        for (; t < end_ticket; ++t) {
-            int sr = 0, dr = 0;
-            if (lane == 0) {
-                const uint32_t p = g_perm[t];
-                if (pack_dst) {
-                    const int b = find_bucket_smem(s_end, num_buckets, t);
-                    sr = static_cast<int>(p & 0x1fffffu);
-                    dr = b * rows_per_bucket + static_cast<int>(p >> 21);
-                } else {
-                    sr = static_cast<int>(p);
-                    dr = __ldg(&index[sr]);
-                }
-            }
-            sr = __shfl_sync(kFullMask, sr, 0);
-            dr = __shfl_sync(kFullMask, dr, 0);
-            const float4 v = __ldg(&src4[(static_cast<size_t>(sr) << 5) + lane]);
-            float* dst_ptr = output + (static_cast<size_t>(dr) << 7) + (lane << 2);
-            atomicAdd(&dst_ptr[0], v.x); atomicAdd(&dst_ptr[1], v.y);
-            atomicAdd(&dst_ptr[2], v.z); atomicAdd(&dst_ptr[3], v.w);
-        }
+    // Coalesced 128-bit direct writeback of `[valid_rows, 128]` (`32` float4s per row)
+    int valid_rows = M - row_base;
+    if (valid_rows > 64) valid_rows = 64;
+    for (int r_loc = warp; r_loc < valid_rows; r_loc += kWarpsPerBlock) {
+        const float4 out_v = make_float4(
+            s_plane[0][r_loc][lane],
+            s_plane[1][r_loc][lane],
+            s_plane[2][r_loc][lane],
+            s_plane[3][r_loc][lane]);
+        store_cs_float4(&out4[(static_cast<size_t>(row_base + r_loc) << 5) + lane], out_v);
     }
 }
 
-__global__ __launch_bounds__(kThreads) void scatter_add_perm_general_kernel(
+// General Shared-Memory / L2 Slice Gather Kernel for arbitrary `D` (or `M > 65,536`):
+// When `rows_per_bucket * D <= 8,192` (`<= 32 KiB`), accumulates in shared memory with zero global atomics!
+// Otherwise (`rows_per_bucket * D > 8,192`), accumulates into the slice's L2-resident `output` rows (`zeroed` beforehand).
+__global__ __launch_bounds__(kThreads) void scatter_add_slice_general_kernel(
     const float* __restrict__ src,
     const int* __restrict__ index,
     float* __restrict__ output,
     int D,
+    int M,
     int rows_per_bucket,
-    int num_buckets,
     bool pack_dst,
-    bool vec4_aligned) {
-    __shared__ int s_end[kMaxBuckets];
+    bool vec4_aligned,
+    bool use_smem_slice) {
+    __shared__ float s_out[kSmemOutLimit];
 
     const int tid = static_cast<int>(threadIdx.x);
-    if (tid < num_buckets) {
-        s_end[tid] = g_bucket_end[tid];
-    }
-    __syncthreads();
-
-    const int valid_n = g_bucket_cnt[0];
+    const int warp = tid >> 5;
     const int lane = tid & 31;
+    const int slice_id = static_cast<int>(blockIdx.x);
+    const int row_base = slice_id * rows_per_bucket;
+    if (row_base >= M) return;
 
-    while (true) {
-        int base_ticket = 0;
+    int valid_rows = M - row_base;
+    if (valid_rows > rows_per_bucket) valid_rows = rows_per_bucket;
+    const int slice_elems = valid_rows * D;
+
+    if (use_smem_slice) {
+        for (int i = tid; i < slice_elems; i += kThreads) {
+            s_out[i] = 0.0f;
+        }
+        __syncthreads();
+    }
+
+    const int p_start = g_bucket_start[slice_id];
+    const int p_end = g_bucket_end[slice_id];
+    float* dst_root = use_smem_slice
+                          ? s_out
+                          : (output + static_cast<size_t>(row_base) * static_cast<size_t>(D));
+
+    for (int t = p_start + warp; t < p_end; t += kWarpsPerBlock) {
+        int sr = 0, dr_loc = 0;
         if (lane == 0) {
-            base_ticket = static_cast<int>(atomicAdd(&g_warp_ticket, 16u));
-        }
-        base_ticket = __shfl_sync(kFullMask, base_ticket, 0);
-        if (base_ticket >= valid_n) {
-            break;
-        }
-
-        const int end_ticket = ((base_ticket + 16) < valid_n) ? (base_ticket + 16) : valid_n;
-        for (int t = base_ticket; t < end_ticket; ++t) {
-            int src_row = 0;
-            int dst_row = 0;
-            if (lane == 0) {
-                const uint32_t p = g_perm[t];
-                if (pack_dst) {
-                    const int b = find_bucket_smem(s_end, num_buckets, t);
-                    src_row = static_cast<int>(p & 0x1fffffu);
-                    dst_row = b * rows_per_bucket + static_cast<int>(p >> 21);
-                } else {
-                    src_row = static_cast<int>(p);
-                    dst_row = __ldg(&index[src_row]);
-                }
-            }
-            src_row = __shfl_sync(kFullMask, src_row, 0);
-            dst_row = __shfl_sync(kFullMask, dst_row, 0);
-
-            if (vec4_aligned) {
-                const int D4 = D >> 2;
-                const float4* src4 = reinterpret_cast<const float4*>(src) +
-                                     static_cast<size_t>(src_row) * static_cast<size_t>(D4);
-                float* dst_base = output + static_cast<size_t>(dst_row) * static_cast<size_t>(D);
-                for (int c4 = lane; c4 < D4; c4 += kWarp) {
-                    const float4 v = __ldg(&src4[c4]);
-                    const int c0 = c4 << 2;
-                    atomicAdd(&dst_base[c0 + 0], v.x);
-                    atomicAdd(&dst_base[c0 + 1], v.y);
-                    atomicAdd(&dst_base[c0 + 2], v.z);
-                    atomicAdd(&dst_base[c0 + 3], v.w);
-                }
+            const uint32_t p = g_perm[t];
+            if (pack_dst) {
+                sr = static_cast<int>(p & 0x1fffffu);
+                dr_loc = static_cast<int>(p >> 21);
             } else {
-                const float* src_base = src + static_cast<size_t>(src_row) * static_cast<size_t>(D);
-                float* dst_base = output + static_cast<size_t>(dst_row) * static_cast<size_t>(D);
-                for (int c = lane; c < D; c += kWarp) {
-                    atomicAdd(&dst_base[c], __ldg(&src_base[c]));
-                }
+                sr = static_cast<int>(p);
+                dr_loc = __ldg(&index[sr]) - row_base;
+            }
+        }
+        sr = __shfl_sync(kFullMask, sr, 0);
+        dr_loc = __shfl_sync(kFullMask, dr_loc, 0);
+
+        float* dst_row = dst_root + static_cast<size_t>(dr_loc) * static_cast<size_t>(D);
+        if (vec4_aligned) {
+            const int D4 = D >> 2;
+            const float4* src_row4 = reinterpret_cast<const float4*>(src) +
+                                     static_cast<size_t>(sr) * static_cast<size_t>(D4);
+            for (int c4 = lane; c4 < D4; c4 += kWarp) {
+                const float4 v = __ldg(&src_row4[c4]);
+                const int c0 = c4 << 2;
+                atomicAdd(&dst_row[c0 + 0], v.x);
+                atomicAdd(&dst_row[c0 + 1], v.y);
+                atomicAdd(&dst_row[c0 + 2], v.z);
+                atomicAdd(&dst_row[c0 + 3], v.w);
+            }
+        } else {
+            const float* src_row = src + static_cast<size_t>(sr) * static_cast<size_t>(D);
+            for (int c = lane; c < D; c += kWarp) {
+                atomicAdd(&dst_row[c], __ldg(&src_row[c]));
+            }
+        }
+    }
+
+    if (use_smem_slice) {
+        __syncthreads();
+        float* out_slice = output + static_cast<size_t>(row_base) * static_cast<size_t>(D);
+        if (vec4_aligned && ((slice_elems & 3) == 0)) {
+            float4* out_slice4 = reinterpret_cast<float4*>(out_slice);
+            const float4* s_out4 = reinterpret_cast<const float4*>(s_out);
+            const int n4 = slice_elems >> 2;
+            for (int i4 = tid; i4 < n4; i4 += kThreads) {
+                store_cs_float4(&out_slice4[i4], s_out4[i4]);
+            }
+        } else {
+            for (int i = tid; i < slice_elems; i += kThreads) {
+                out_slice[i] = s_out[i];
             }
         }
     }
 }
 
 // ============================================================================
-// Path 3: Direct Warp-Cooperative / Elementwise Scatter (L2-Resident Output <= 3 MiB)
+// Path 3: Direct Warp-Cooperative / Elementwise Scatter (Small N or N > 2,000,000)
 // ============================================================================
 __global__ __launch_bounds__(kThreads) void scatter_add_direct_warp_vec4_kernel(
     const float4* __restrict__ src4,
@@ -613,7 +673,7 @@ inline bool is_aligned_16(const void* ptr) {
     return (reinterpret_cast<uintptr_t>(ptr) & 15u) == 0u;
 }
 
-inline void zero_output_fast(float* output, size_t total_elems, int reset_num_buckets) {
+inline void zero_output_fast(float* output, size_t total_elems) {
     if (is_aligned_16(output) && total_elems >= 4) {
         const size_t n_vec4 = total_elems >> 2;
         const size_t tail_start = n_vec4 << 2;
@@ -621,14 +681,13 @@ inline void zero_output_fast(float* output, size_t total_elems, int reset_num_bu
         if (blocks < 1) blocks = 1;
         if (blocks > 640) blocks = 640;
         zero_output_vec4_kernel<<<static_cast<unsigned>(blocks), kThreads>>>(
-            reinterpret_cast<float4*>(output), n_vec4, output, tail_start, total_elems,
-            reset_num_buckets);
+            reinterpret_cast<float4*>(output), n_vec4, output, tail_start, total_elems);
     } else {
         int blocks = static_cast<int>((total_elems + kThreads * 4 - 1) / (kThreads * 4));
         if (blocks < 1) blocks = 1;
         if (blocks > 640) blocks = 640;
         zero_output_scalar_kernel<<<static_cast<unsigned>(blocks), kThreads>>>(
-            output, total_elems, reset_num_buckets);
+            output, total_elems);
     }
 }
 
@@ -641,37 +700,15 @@ extern "C" void solve(const float* src, const int* index, float* output, int N, 
     }
 
     const size_t out_elems = static_cast<size_t>(M) * static_cast<size_t>(D);
-    const size_t out_bytes = out_elems * sizeof(float);
     const bool vec4_aligned = ((D & 3) == 0) && is_aligned_16(src) && is_aligned_16(output);
 
-    const bool use_bucketed = (!SA_FORCE_DIRECT &&
-                               out_elems > static_cast<size_t>(kSmemOutLimit) &&
-                               out_bytes > (3u * 1024u * 1024u) &&
-                               D >= 32 &&
-                               N >= 16384 &&
-                               N <= kMaxBucketedN);
-
-    int num_buckets = 0;
-    int rows_per_bucket = 1;
-    bool pack_dst = false;
-    if (use_bucketed) {
-        // Target ~512 KiB output slice per bucket (`<= 1024` rows when `D >= 128`) so BOTH
-        // deep 100% L2 residency AND 32-bit `(dst_local << 21) | src_row` packing hold!
-        constexpr size_t kTargetSliceBytes = 524288u;
-        num_buckets = static_cast<int>((out_bytes + kTargetSliceBytes - 1) / kTargetSliceBytes);
-        if (num_buckets < 2) num_buckets = 2;
-        if (num_buckets > kMaxBuckets) num_buckets = kMaxBuckets;
-        rows_per_bucket = (M + num_buckets - 1) / num_buckets;
-        pack_dst = (rows_per_bucket <= 2048);
-    }
-
-    zero_output_fast(output, out_elems, num_buckets);
-
     if (N <= 0) {
+        zero_output_fast(output, out_elems);
         return;
     }
 
     if (out_elems <= static_cast<size_t>(kSmemOutLimit)) {
+        zero_output_fast(output, out_elems);
         const size_t work = static_cast<size_t>(N) * static_cast<size_t>(D);
         int blocks = static_cast<int>((work + kThreads * 8 - 1) / (kThreads * 8));
         if (blocks < 1) blocks = 1;
@@ -681,28 +718,66 @@ extern "C" void solve(const float* src, const int* index, float* output, int N, 
         return;
     }
 
-    if (use_bucketed) {
-        int hist_blocks = (N + kThreads * 4 - 1) / (kThreads * 4);
+    const bool use_slice_gather = (D >= 16 && N >= 8192 && N <= kMaxBucketedN);
+    if (use_slice_gather) {
+        int rows_per_bucket = 1;
+        int shift_bits = 0;
+        if (vec4_aligned && D == 128 && M <= 64 * kMaxSlices) {
+            rows_per_bucket = 64;
+            shift_bits = 6;  // exact power-of-2 shift (`dst >> 6`) -> zero integer division!
+        } else {
+            int max_smem_rows = kSmemOutLimit / D;
+            if (max_smem_rows < 1) max_smem_rows = 1;
+            // Pick largest power-of-2 <= max_smem_rows if `M <= rows * kMaxSlices`, else ceil(M / kMaxSlices)
+            int p2 = 1;
+            int sb = 0;
+            while ((p2 << 1) <= max_smem_rows && (p2 << 1) <= 2048) {
+                p2 <<= 1;
+                ++sb;
+            }
+            if (p2 >= 4 && M <= p2 * kMaxSlices) {
+                rows_per_bucket = p2;
+                shift_bits = sb;
+            } else {
+                rows_per_bucket = (M + kMaxSlices - 1) / kMaxSlices;
+                shift_bits = 0;
+            }
+        }
+
+        const int num_buckets = (M + rows_per_bucket - 1) / rows_per_bucket;
+        const bool pack_dst = (rows_per_bucket <= 2048);
+        const bool use_smem_slice =
+            (static_cast<size_t>(rows_per_bucket) * static_cast<size_t>(D) <=
+             static_cast<size_t>(kSmemOutLimit));
+
+        if (!use_smem_slice) {
+            zero_output_fast(output, out_elems);
+        }
+        reset_bucket_state_kernel<<<static_cast<unsigned>((num_buckets + kThreads - 1) / kThreads), kThreads>>>(
+            num_buckets);
+
+        int hist_blocks = (N + kThreads * 8 - 1) / (kThreads * 8);
         if (hist_blocks < 1) hist_blocks = 1;
         if (hist_blocks > 320) hist_blocks = 320;
         bucket_histogram_fused_prefix_kernel<<<static_cast<unsigned>(hist_blocks), kThreads>>>(
-            index, N, M, rows_per_bucket, num_buckets);
+            index, N, M, rows_per_bucket, num_buckets, shift_bits);
 
         const int scatter_blocks = (N + kThreads * 4 - 1) / (kThreads * 4);
         bucket_scatter_perm_kernel<<<static_cast<unsigned>(scatter_blocks), kThreads>>>(
-            index, N, M, rows_per_bucket, num_buckets, pack_dst);
+            index, N, M, rows_per_bucket, num_buckets, shift_bits, pack_dst);
 
-        if (vec4_aligned && D == 128) {
-            scatter_add_perm_d128_vec4_kernel<<<160u, kThreads>>>(
-                reinterpret_cast<const float4*>(src), index, output,
-                rows_per_bucket, num_buckets, pack_dst);
+        if (vec4_aligned && D == 128 && rows_per_bucket == 64 && use_smem_slice) {
+            scatter_add_smem_slice_d128_vec4_kernel<<<static_cast<unsigned>(num_buckets), kThreads>>>(
+                reinterpret_cast<const float4*>(src), index, reinterpret_cast<float4*>(output),
+                M, pack_dst);
         } else {
-            scatter_add_perm_general_kernel<<<160u, kThreads>>>(
-                src, index, output, D, rows_per_bucket, num_buckets, pack_dst, vec4_aligned);
+            scatter_add_slice_general_kernel<<<static_cast<unsigned>(num_buckets), kThreads>>>(
+                src, index, output, D, M, rows_per_bucket, pack_dst, vec4_aligned, use_smem_slice);
         }
         return;
     }
 
+    zero_output_fast(output, out_elems);
     if (vec4_aligned && D >= 32) {
         int blocks = (N + kWarpsPerBlock - 1) / kWarpsPerBlock;
         if (blocks > 1280) blocks = 1280;
