@@ -132,13 +132,52 @@ __device__ __forceinline__ uint32_t pack_half2(__half a, __half b) {
     __half2 h2 = __halves2half2(a, b);
     return *reinterpret_cast<const uint32_t*>(&h2);
 }
+
+__device__ __forceinline__ void split_f32x4_to_u2(
+    float4 v, uint2& hi, uint2& lo) {
+    __half h0, l0, h1, l1, h2, l2, h3, l3;
+    split_f32_to_2f16(v.x, h0, l0);
+    split_f32_to_2f16(v.y, h1, l1);
+    split_f32_to_2f16(v.z, h2, l2);
+    split_f32_to_2f16(v.w, h3, l3);
+    hi = make_uint2(pack_half2(h0, h1), pack_half2(h2, h3));
+    lo = make_uint2(pack_half2(l0, l1), pack_half2(l2, l3));
+}
+
+__device__ __forceinline__ void ldmatrix_x2(
+    uint32_t& r0, uint32_t& r1, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0, %1}, [%2];\n"
+        : "=r"(r0), "=r"(r1)
+        : "r"(addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x4(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(addr));
+}
+
+__device__ __forceinline__ void ldmatrix_x4_trans(
+    uint32_t& r0, uint32_t& r1, uint32_t& r2, uint32_t& r3, const void* smem_ptr) {
+    uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(smem_ptr));
+    asm volatile(
+        "ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0, %1, %2, %3}, [%4];\n"
+        : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3)
+        : "r"(addr));
+}
 #endif
 
 // SM 7.5+ 3-MMA FP16-split Tensor Core FlashAttention + Fused 3-MMA Gate Projection:
 // - Specialized for d_k == 64 (e.g., benchmark M=4096, d_model=512, h=8).
 // - Br = 64 (4 warps, 16 Q rows per warp), Bc = 32 KV rows per tile.
 // - Q_hi/Q_lo stay in registers; P stays in registers directly from S -> zero sQ/sP smem.
-// - Fused gate epilogue computes G = X @ W_g_head with the same 3-MMA engine in smem.
+// - XOR-swizzled row-major sK/sV/sX/sW in 16 KB smem union -> 3 blocks/SM, 0 bank conflicts,
+//   vectorized STS.64 stores and ldmatrix.sync.aligned.m8n8.{x2,x4,x4.trans} loads.
 // - Complete SIMT fallback under #else so low-arch PTX builds remain 100% functional.
 constexpr int kBr = 64;
 #if __CUDA_ARCH__ >= 750
@@ -148,7 +187,7 @@ constexpr int kDk = 64;
 constexpr int kWarps = 4;
 constexpr int kThreads = kWarps * kWarpSize;  // 128
 
-__global__ void __launch_bounds__(kThreads, 2)
+__global__ void __launch_bounds__(kThreads, 3)
 gated_attention_dk64_tc_kernel(const float* __restrict__ Q,
                                const float* __restrict__ K,
                                const float* __restrict__ V,
@@ -179,12 +218,23 @@ gated_attention_dk64_tc_kernel(const float* __restrict__ Q,
     const bool valid_r0 = (warp_row0 < q_len);
     const bool valid_r1 = (warp_row1 < q_len);
 
-    // Shared memory reused across K, V_T, and (X, W_g_T) in the gate epilogue:
-    // Max size: 4 * 64 * 40 * sizeof(__half) = 20,480 bytes (20 KB).
-    __shared__ __half sA_hi[64][40];
-    __shared__ __half sA_lo[64][40];
-    __shared__ __half sB_hi[64][40];
-    __shared__ __half sB_lo[64][40];
+    // 16 KB shared memory union (3 blocks/SM = 48 KB/SM on T4):
+    // - KV phase: XOR-swizzled row-major sK_hi/sK_lo/sV_hi/sV_lo [32][64] (4 x 4 KB = 16 KB)
+    // - Gate phase: XOR-swizzled row-major sX_hi/sX_lo [64][32] + sW_hi/sW_lo [32][64] (16 KB)
+    __shared__ union {
+        struct {
+            __half k_hi[32][64];
+            __half k_lo[32][64];
+            __half v_hi[32][64];
+            __half v_lo[32][64];
+        } kv;
+        struct {
+            __half x_hi[64][32];
+            __half x_lo[64][32];
+            __half w_hi[32][64];
+            __half w_lo[32][64];
+        } gate;
+    } smem;
 
     // Load Q_hi and Q_lo for this warp's 16 rows directly into registers (k = 0..63, 8 slices of 8).
     uint32_t q_hi_a0[8], q_hi_a1[8];
@@ -221,54 +271,35 @@ gated_attention_dk64_tc_kernel(const float* __restrict__ Q,
     float l0 = 0.0f, l1 = 0.0f;
 
     const int q_max_row = q_block_row + q_len - 1;
-    // Reuse sA_hi/sA_lo as sK_hi[32][72] / sK_lo[32][72] via flat pointer.
-    __half* sK_hi = &sA_hi[0][0];
-    __half* sK_lo = &sA_lo[0][0];
-    constexpr int kKStride = 72;
+    const int lane_r8 = lane & 7;
+    const int lane_t4 = lane >> 3;  // 0..3
 
     for (int k_start = 0; k_start <= q_max_row; k_start += kBc) {
         const int kv_len = min(kBc, M - k_start);
 
-        // Load K tile into sK_hi/sK_lo (sA) and V tile transposed into sB_hi/sB_lo in one sync.
+        // Load K and V tiles row-major with XOR swizzle (STS.64, 0 bank conflicts).
         for (int idx = tid; idx < kBc * 16; idx += kThreads) {
             const int r = idx >> 4;
             const int c4 = (idx & 15) << 2;
+            const int c8 = c4 >> 3;
+            const int col_swiz = ((c8 ^ (r & 7)) << 3) | (c4 & 4);
             const bool in_kv = (r < kv_len);
             const size_t row_off = static_cast<size_t>(k_start + r) * d_model + head_offset + c4;
             float4 kv = in_kv ? *reinterpret_cast<const float4*>(&K[row_off])
                               : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             float4 vv = in_kv ? *reinterpret_cast<const float4*>(&V[row_off])
                               : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            __half h0, lo0, h1, lo1, h2, lo2, h3, lo3;
-            split_f32_to_2f16(kv.x, h0, lo0);
-            split_f32_to_2f16(kv.y, h1, lo1);
-            split_f32_to_2f16(kv.z, h2, lo2);
-            split_f32_to_2f16(kv.w, h3, lo3);
-            sK_hi[r * kKStride + c4 + 0] = h0;
-            sK_hi[r * kKStride + c4 + 1] = h1;
-            sK_hi[r * kKStride + c4 + 2] = h2;
-            sK_hi[r * kKStride + c4 + 3] = h3;
-            sK_lo[r * kKStride + c4 + 0] = lo0;
-            sK_lo[r * kKStride + c4 + 1] = lo1;
-            sK_lo[r * kKStride + c4 + 2] = lo2;
-            sK_lo[r * kKStride + c4 + 3] = lo3;
-
-            split_f32_to_2f16(vv.x, h0, lo0);
-            split_f32_to_2f16(vv.y, h1, lo1);
-            split_f32_to_2f16(vv.z, h2, lo2);
-            split_f32_to_2f16(vv.w, h3, lo3);
-            sB_hi[c4 + 0][r] = h0;
-            sB_hi[c4 + 1][r] = h1;
-            sB_hi[c4 + 2][r] = h2;
-            sB_hi[c4 + 3][r] = h3;
-            sB_lo[c4 + 0][r] = lo0;
-            sB_lo[c4 + 1][r] = lo1;
-            sB_lo[c4 + 2][r] = lo2;
-            sB_lo[c4 + 3][r] = lo3;
+            uint2 khi, klo, vhi, vlo;
+            split_f32x4_to_u2(kv, khi, klo);
+            split_f32x4_to_u2(vv, vhi, vlo);
+            *reinterpret_cast<uint2*>(&smem.kv.k_hi[r][col_swiz]) = khi;
+            *reinterpret_cast<uint2*>(&smem.kv.k_lo[r][col_swiz]) = klo;
+            *reinterpret_cast<uint2*>(&smem.kv.v_hi[r][col_swiz]) = vhi;
+            *reinterpret_cast<uint2*>(&smem.kv.v_lo[r][col_swiz]) = vlo;
         }
         __syncthreads();
 
-        // Compute S = Q @ K^T (16 x 32 per warp -> 4 n-tiles of 16 x 8) via 3-MMA.
+        // Compute S = Q @ K^T (16 x 32 per warp -> 4 n-tiles of 16 x 8) via ldmatrix.x4 + 3-MMA.
         float s0[4], s1[4], s2[4], s3[4];
 #pragma unroll
         for (int n = 0; n < 4; ++n) {
@@ -280,15 +311,15 @@ gated_attention_dk64_tc_kernel(const float* __restrict__ Q,
 
 #pragma unroll
         for (int ks = 0; ks < 8; ++ks) {
-            const int k_col = ks * 8 + 2 * t;
+            const int k_col_swiz = (ks ^ lane_r8) << 3;
+            uint32_t b_hi[4], b_lo[4];
+            ldmatrix_x4(b_hi[0], b_hi[1], b_hi[2], b_hi[3], &smem.kv.k_hi[lane][k_col_swiz]);
+            ldmatrix_x4(b_lo[0], b_lo[1], b_lo[2], b_lo[3], &smem.kv.k_lo[lane][k_col_swiz]);
 #pragma unroll
             for (int n = 0; n < 4; ++n) {
-                const int k_row = n * 8 + group;
-                const uint32_t b_hi = *reinterpret_cast<const uint32_t*>(&sK_hi[k_row * kKStride + k_col]);
-                const uint32_t b_lo = *reinterpret_cast<const uint32_t*>(&sK_lo[k_row * kKStride + k_col]);
-                mma_m16n8k8_f32_f16(s0[n], s1[n], s2[n], s3[n], q_hi_a0[ks], q_hi_a1[ks], b_hi);
-                mma_m16n8k8_f32_f16(s0[n], s1[n], s2[n], s3[n], q_hi_a0[ks], q_hi_a1[ks], b_lo);
-                mma_m16n8k8_f32_f16(s0[n], s1[n], s2[n], s3[n], q_lo_a0[ks], q_lo_a1[ks], b_hi);
+                mma_m16n8k8_f32_f16(s0[n], s1[n], s2[n], s3[n], q_hi_a0[ks], q_hi_a1[ks], b_hi[n]);
+                mma_m16n8k8_f32_f16(s0[n], s1[n], s2[n], s3[n], q_hi_a0[ks], q_hi_a1[ks], b_lo[n]);
+                mma_m16n8k8_f32_f16(s0[n], s1[n], s2[n], s3[n], q_lo_a0[ks], q_lo_a1[ks], b_hi[n]);
             }
         }
 
@@ -357,25 +388,31 @@ gated_attention_dk64_tc_kernel(const float* __restrict__ Q,
             o3[n] *= alpha1;
         }
 
-        // Accumulate O += P @ V via 3-MMA (P is already in registers, V is already in sB!).
+        // Accumulate O += P @ V via ldmatrix.x4.trans + 3-MMA (P in registers, V row-major in smem).
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            const int k_col = ks * 8 + 2 * t;
+            const int v_row = ks * 8 + lane_r8;
 #pragma unroll
-            for (int n = 0; n < 8; ++n) {
-                const int v_col = n * 8 + group;
-                const uint32_t b_hi = *reinterpret_cast<const uint32_t*>(&sB_hi[v_col][k_col]);
-                const uint32_t b_lo = *reinterpret_cast<const uint32_t*>(&sB_lo[v_col][k_col]);
-                mma_m16n8k8_f32_f16(o0[n], o1[n], o2[n], o3[n], p_hi_a0[ks], p_hi_a1[ks], b_hi);
-                mma_m16n8k8_f32_f16(o0[n], o1[n], o2[n], o3[n], p_hi_a0[ks], p_hi_a1[ks], b_lo);
-                mma_m16n8k8_f32_f16(o0[n], o1[n], o2[n], o3[n], p_lo_a0[ks], p_lo_a1[ks], b_hi);
+            for (int half_n = 0; half_n < 2; ++half_n) {
+                const int c8 = half_n * 4 + lane_t4;
+                const int v_col_swiz = (c8 ^ lane_r8) << 3;
+                uint32_t b_hi[4], b_lo[4];
+                ldmatrix_x4_trans(b_hi[0], b_hi[1], b_hi[2], b_hi[3], &smem.kv.v_hi[v_row][v_col_swiz]);
+                ldmatrix_x4_trans(b_lo[0], b_lo[1], b_lo[2], b_lo[3], &smem.kv.v_lo[v_row][v_col_swiz]);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int n = half_n * 4 + ni;
+                    mma_m16n8k8_f32_f16(o0[n], o1[n], o2[n], o3[n], p_hi_a0[ks], p_hi_a1[ks], b_hi[ni]);
+                    mma_m16n8k8_f32_f16(o0[n], o1[n], o2[n], o3[n], p_hi_a0[ks], p_hi_a1[ks], b_lo[ni]);
+                    mma_m16n8k8_f32_f16(o0[n], o1[n], o2[n], o3[n], p_lo_a0[ks], p_lo_a1[ks], b_hi[ni]);
+                }
             }
         }
         __syncthreads();
     }
 
     // Fused Gate Projection Epilogue: G_tile = X[q_block_row : +64, :] @ W_g[:, head_offset : +64]
-    // Computed with the same 3-MMA engine in K-tiles of 32.
+    // Computed with XOR-swizzled ldmatrix.{x2, x4.trans} + 3-MMA in K-tiles of 32.
     float g0[8], g1[8], g2[8], g3[8];
 #pragma unroll
     for (int n = 0; n < 8; ++n) {
@@ -385,69 +422,65 @@ gated_attention_dk64_tc_kernel(const float* __restrict__ Q,
         g3[n] = 0.0f;
     }
 
+    const int x_ld_row = warp_id * 16 + (lane & 15);
+    const int x_ld_swiz_mask = (x_ld_row >> 1) & 3;
+
     for (int k_tile = 0; k_tile < d_model; k_tile += 32) {
-        // Load X[64 x 32] into sA_hi[64][40] / sA_lo[64][40]
+        // Load X[64 x 32] row-major with XOR swizzle (STS.64, 0 bank conflicts).
         for (int idx = tid; idx < 64 * 8; idx += kThreads) {
             const int r = idx >> 3;
             const int c4 = (idx & 7) << 2;
+            const int c8 = c4 >> 3;
+            const int col_swiz = ((c8 ^ ((r >> 1) & 3)) << 3) | (c4 & 4);
             const int g_r = q_block_row + r;
             float4 xv = (r < q_len && k_tile + c4 < d_model)
                             ? *reinterpret_cast<const float4*>(
                                   &X[static_cast<size_t>(g_r) * d_model + k_tile + c4])
                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            __half h0, lo0, h1, lo1, h2, lo2, h3, lo3;
-            split_f32_to_2f16(xv.x, h0, lo0);
-            split_f32_to_2f16(xv.y, h1, lo1);
-            split_f32_to_2f16(xv.z, h2, lo2);
-            split_f32_to_2f16(xv.w, h3, lo3);
-            sA_hi[r][c4 + 0] = h0;
-            sA_hi[r][c4 + 1] = h1;
-            sA_hi[r][c4 + 2] = h2;
-            sA_hi[r][c4 + 3] = h3;
-            sA_lo[r][c4 + 0] = lo0;
-            sA_lo[r][c4 + 1] = lo1;
-            sA_lo[r][c4 + 2] = lo2;
-            sA_lo[r][c4 + 3] = lo3;
+            uint2 xhi, xlo;
+            split_f32x4_to_u2(xv, xhi, xlo);
+            *reinterpret_cast<uint2*>(&smem.gate.x_hi[r][col_swiz]) = xhi;
+            *reinterpret_cast<uint2*>(&smem.gate.x_lo[r][col_swiz]) = xlo;
         }
-        // Load W_g[32 x 64] transposed into sB_hi[64][40] / sB_lo[64][40]
+        // Load W_g[32 x 64] row-major with XOR swizzle (STS.64, 0 bank conflicts).
         for (int idx = tid; idx < 32 * 16; idx += kThreads) {
             const int r = idx >> 4;
             const int c4 = (idx & 15) << 2;
+            const int c8 = c4 >> 3;
+            const int col_swiz = ((c8 ^ (r & 7)) << 3) | (c4 & 4);
             float4 wv = (k_tile + r < d_model)
                             ? *reinterpret_cast<const float4*>(
                                   &W_g[static_cast<size_t>(k_tile + r) * d_model + head_offset + c4])
                             : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-            __half h0, lo0, h1, lo1, h2, lo2, h3, lo3;
-            split_f32_to_2f16(wv.x, h0, lo0);
-            split_f32_to_2f16(wv.y, h1, lo1);
-            split_f32_to_2f16(wv.z, h2, lo2);
-            split_f32_to_2f16(wv.w, h3, lo3);
-            sB_hi[c4 + 0][r] = h0;
-            sB_hi[c4 + 1][r] = h1;
-            sB_hi[c4 + 2][r] = h2;
-            sB_hi[c4 + 3][r] = h3;
-            sB_lo[c4 + 0][r] = lo0;
-            sB_lo[c4 + 1][r] = lo1;
-            sB_lo[c4 + 2][r] = lo2;
-            sB_lo[c4 + 3][r] = lo3;
+            uint2 whi, wlo;
+            split_f32x4_to_u2(wv, whi, wlo);
+            *reinterpret_cast<uint2*>(&smem.gate.w_hi[r][col_swiz]) = whi;
+            *reinterpret_cast<uint2*>(&smem.gate.w_lo[r][col_swiz]) = wlo;
         }
         __syncthreads();
 
 #pragma unroll
         for (int ks = 0; ks < 4; ++ks) {
-            const int k_col = ks * 8 + 2 * t;
-            const uint32_t a_hi0 = *reinterpret_cast<const uint32_t*>(&sA_hi[warp_row0][k_col]);
-            const uint32_t a_hi1 = *reinterpret_cast<const uint32_t*>(&sA_hi[warp_row1][k_col]);
-            const uint32_t a_lo0 = *reinterpret_cast<const uint32_t*>(&sA_lo[warp_row0][k_col]);
-            const uint32_t a_lo1 = *reinterpret_cast<const uint32_t*>(&sA_lo[warp_row1][k_col]);
+            const int x_col_swiz = (ks ^ x_ld_swiz_mask) << 3;
+            uint32_t a_hi0, a_hi1, a_lo0, a_lo1;
+            ldmatrix_x2(a_hi0, a_hi1, &smem.gate.x_hi[x_ld_row][x_col_swiz]);
+            ldmatrix_x2(a_lo0, a_lo1, &smem.gate.x_lo[x_ld_row][x_col_swiz]);
+
+            const int w_row = ks * 8 + lane_r8;
 #pragma unroll
-            for (int n = 0; n < 8; ++n) {
-                const int w_col = n * 8 + group;
-                const uint32_t b_hi = *reinterpret_cast<const uint32_t*>(&sB_hi[w_col][k_col]);
-                const uint32_t b_lo = *reinterpret_cast<const uint32_t*>(&sB_lo[w_col][k_col]);
-                mma_m16n8k8_f32_f16(g0[n], g1[n], g2[n], g3[n], a_hi0, a_hi1, b_hi);
-                mma_m16n8k8_f32_f16(g0[n], g1[n], g2[n], g3[n], a_hi0, a_hi1, b_lo);
-                mma_m16n8k8_f32_f16(g0[n], g1[n], g2[n], g3[n], a_lo0, a_lo1, b_hi);
+            for (int half_n = 0; half_n < 2; ++half_n) {
+                const int c8 = half_n * 4 + lane_t4;
+                const int w_col_swiz = (c8 ^ lane_r8) << 3;
+                uint32_t b_hi[4], b_lo[4];
+                ldmatrix_x4_trans(b_hi[0], b_hi[1], b_hi[2], b_hi[3], &smem.gate.w_hi[w_row][w_col_swiz]);
+                ldmatrix_x4_trans(b_lo[0], b_lo[1], b_lo[2], b_lo[3], &smem.gate.w_lo[w_row][w_col_swiz]);
+#pragma unroll
+                for (int ni = 0; ni < 4; ++ni) {
+                    const int n = half_n * 4 + ni;
+                    mma_m16n8k8_f32_f16(g0[n], g1[n], g2[n], g3[n], a_hi0, a_hi1, b_hi[ni]);
+                    mma_m16n8k8_f32_f16(g0[n], g1[n], g2[n], g3[n], a_hi0, a_hi1, b_lo[ni]);
+                    mma_m16n8k8_f32_f16(g0[n], g1[n], g2[n], g3[n], a_lo0, a_lo1, b_hi[ni]);
+                }
             }
         }
         __syncthreads();
